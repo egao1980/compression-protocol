@@ -53,12 +53,36 @@
   `(handler-case (progn ,@body)
      (chipz:chipz-error (c) (%corrupt ,algorithm c))))
 
+;;; chipz reads ahead past the end of a raw deflate stream whose last code
+;;; ends on the input's last byte, and signals PREMATURE-END-OF-STREAM where
+;;; zlib decodes it (one stream in 40 from zlib level 9 in our test corpus).
+;;; zlib and gzip data have a trailer after the deflate stream; raw deflate
+;;; has nothing, and bytes after its final block are never read as data. So
+;;; raw deflate input gets +DEFLATE-PADDING+ zero bytes, in memory and on a
+;;; stream. zlib and gzip input is left as it is.
+
+(defparameter +deflate-padding+
+  (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)
+  "The zero bytes appended to raw deflate input for chipz's read-ahead. Data.")
+
+(defun %padded (algorithm octets)
+  "OCTETS, followed by +DEFLATE-PADDING+ when ALGORITHM is :DEFLATE (a fresh vector)."
+  (if (eq algorithm :deflate)
+      (concatenate '(simple-array (unsigned-byte 8) (*)) octets +deflate-padding+)
+      octets))
+
+(defun %padded-input (algorithm input)
+  "INPUT, followed by +DEFLATE-PADDING+ when ALGORITHM is :DEFLATE."
+  (if (eq algorithm :deflate)
+      (make-concatenated-stream input (compression-protocol::%octet-input (copy-seq +deflate-padding+)))
+      input))
+
 (defun %decompress (algorithm data)
   (let ((octets (compression-protocol::%ensure-octets data)))
     (%translating-chipz-errors (algorithm)
       (if (member algorithm '(:bzip2 :bz2))
           (chipz:decompress nil 'chipz:bzip2 octets)
-          (chipz:decompress nil (%chipz-format algorithm) octets)))))
+          (chipz:decompress nil (%chipz-format algorithm) (%padded algorithm octets))))))
 
 (defclass chipz-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
   ((inner :initarg :inner :reader %inner)
@@ -89,7 +113,7 @@ COMPRESSION-ERROR."))
                            (if (member algorithm '(:bzip2 :bz2))
                                'chipz:bzip2
                                (%chipz-format algorithm))
-                           input))))
+                           (%padded-input algorithm input)))))
 
 (macrolet ((define-chipz-codec (algorithm)
              `(progn
