@@ -110,8 +110,8 @@
 
 ;;; A raw deflate stream (zlib level 9, one dynamic-Huffman final block) that
 ;;; ends on its last byte, with nothing after it. zlib and unzip decode it;
-;;; chipz alone reads past the end and signals PREMATURE-END-OF-STREAM, so
-;;; the backend pads raw deflate input. The text is generated, not copied.
+;;; chipz before 0.8.1 read past the end and signalled PREMATURE-END-OF-STREAM
+;;; (sharplispers/chipz#3); the backend requires 0.8.1. The text is generated.
 
 (defparameter *deflate-ending-on-the-last-byte*
   (concatenate 'string
