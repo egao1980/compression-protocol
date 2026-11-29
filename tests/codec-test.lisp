@@ -107,3 +107,47 @@
                         (member got '(nil :chipz-cause))
                         (eq got :chipz-cause))
                     (format nil "~(~a~) ~a: ~s" algorithm label got))))))))))
+
+;;; A raw deflate stream (zlib level 9, one dynamic-Huffman final block) that
+;;; ends on its last byte, with nothing after it. zlib and unzip decode it;
+;;; chipz before 0.8.1 read past the end and signalled PREMATURE-END-OF-STREAM
+;;; (sharplispers/chipz#3); the backend requires 0.8.1. The text is generated.
+
+(defparameter *deflate-ending-on-the-last-byte*
+  (concatenate 'string
+  "45516db282300cbc4a8e40d3f423c7418cf398a7e24075c6db5b92287f8096ddcdeee624"
+  "e38d324c57b96084c7dca6bfc276ac7093717baec205ee4b93586095ada501ce4b4368b3"
+  "c46a8c7ea5efc0b0b5f172c9a40a813ae8264ccaa302af659ea466383fd7b1cdcb3df3ef"
+  "332618af4dd641991dbb332befa3ba9af92283a0d9a57d983c509f1dd9fdd4f0d343c386"
+  "a2d8ec066bfc0118cd0e2b93dc71d2b93438db9a2808a75e93c7a9862983650dcae74121"
+  "1c8c4f6a2a9ab710e15fde845a62edc5bd1f82b4dfb1bb2cd542e0b7f15a6199daf8921c"
+  "bf4dea306b27b14a61f2f6bd08b4d947c49ed654ba65cd6aceb33bcfbe3d72145a57a91c"
+  "02becfa4f352d48c1da609126cd7e71af70dc5a01bee70f78f417f96603d0423e2b11d93"
+  "629fcc5670f69e8703173e"))
+
+(defparameter *deflate-ending-on-the-last-byte-text*
+  "beam46 clef23 pitch79 clef28 measure97 note37 rest50 dot2 tie38 pitch50
+pitch19 staff64 clef14 time94 rest47 voice86 duration69 duration35 alter0
+clef47 time89 dot64 pitch74 alter26 clef49 step2 step89 tie81 duration2
+alter17 clef60 pitch83 duration92 voice99 tie44 clef15 time40 alter19 clef72
+beam14 time85 time70 staff19 tie90 beam91 time44 step32 step13 key42 note82
+type24 key92 alter78 step82 measure88 octave63 clef14 staff0 clef59 note25
+pitch59 step22 time43 duration83 octave85 voice5 time60 staff68 pitch4
+octave27 clef57 duration89 staff5 note53 beam27 type25 slur3 dot31 rest89
+measure21 slur71 step31 beam22 duration23 beam9 octave92 beam62 beam10
+duration21")
+
+(defun %hex-octets (hex)
+  (let ((octets (make-array (floor (length hex) 2) :element-type '(unsigned-byte 8))))
+    (dotimes (i (length octets) octets)
+      (setf (aref octets i) (parse-integer hex :start (* 2 i) :end (+ 2 (* 2 i)) :radix 16)))))
+
+(deftest deflate-ending-on-the-last-byte
+  (let ((data (%hex-octets *deflate-ending-on-the-last-byte*))
+        ;; The text is one line; the literal is wrapped at its spaces.
+        (text (encoding-protocol:encode (substitute #\Space #\Newline *deflate-ending-on-the-last-byte-text*))))
+    (ok (= 299 (length data)))
+    (ok (equalp text (decompress data :algorithm :deflate)) "in memory")
+    (ok (equalp text (decompress data :algorithm :deflate :max-output 100000))
+        "bounded: through the decompressing stream")
+    (ok (equalp data (%hex-octets *deflate-ending-on-the-last-byte*)) "the input is not modified")))
