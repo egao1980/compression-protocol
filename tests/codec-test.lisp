@@ -151,3 +151,32 @@ duration21")
     (ok (equalp text (decompress data :algorithm :deflate :max-output 100000))
         "bounded: through the decompressing stream")
     (ok (equalp data (%hex-octets *deflate-ending-on-the-last-byte*)) "the input is not modified")))
+
+;;; compression-protocol#12: the `_rels/.rels` entry of an XLSX written by
+;;; cl-excel (salza2). Raw deflate, one fixed-Huffman final block, so the
+;;; end-of-block code is shorter than the longest code. chipz before 0.8.1
+;;; signalled PREMATURE-END-OF-STREAM; zlib decodes all 279 octets.
+
+(defparameter *fixed-huffman-rels*
+  (concatenate 'string
+               "B3B1AFC8CD51284B2D2ACECCCFB35532D433505248CD4BCE4FC9CC4BB7550A0D71D3B550B2B7"
+               "E3B2094ACD492C012A29CEC82C285600EAC92BB655CA282929B0D2D72F4ECE48CD4D2CD6CB2F"
+               "48CD03CAA4E517E5269600B945E9FA0589C9D989E9A9FA46060666FA45C86628D9A198A9E099"
+               "62AB54E49962A8A4105259904A8CD9F9696999C9A92EF9C9A5B9A9792558AC4053013439B128"
+               "3DB5C456A92247BF3CBF283B293F3F5B0F68A892BE9D8D3E8A07ED00"))
+
+(defparameter *fixed-huffman-rels-text*
+  (format nil "<?xml version=\"1.0\" encoding=\"UTF-8\"?>~%~A"
+          (concatenate 'string
+                       "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                       "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+                       "</Relationships>")))
+
+(deftest deflate-fixed-huffman-final-block
+  (let ((data (%hex-octets *fixed-huffman-rels*))
+        (text (encoding-protocol:encode *fixed-huffman-rels-text*)))
+    (ok (= 180 (length data)))
+    (ok (= 279 (length text)))
+    (ok (equalp text (decompress data :algorithm :deflate)) "in memory")
+    (ok (equalp text (decompress data :algorithm :deflate :max-output 100000))
+        "bounded: through the decompressing stream")))
