@@ -1,5 +1,5 @@
 (defsystem "compression-protocol"
-  :version "0.5.1"
+  :version "0.6.0"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
   :author "egao1980"
   :license "MIT"
@@ -10,17 +10,25 @@
   :components ((:file "package")
                (:file "conditions")
                (:file "octet-stream")
+               (:file "read-available")
                (:file "protocol")
                (:file "zip")
                (:file "tar"))
   :in-order-to ((test-op (test-op "compression-protocol/tests"))))
 
+(defsystem "compression-protocol/testing"
+  :description "Test helpers for streaming decoders: a paced source and sync-flushed fixtures"
+  :depends-on ("compression-protocol" "trivial-gray-streams")
+  :pathname "testing"
+  :components ((:file "paced-source")))
+
 (defsystem "compression-protocol/tests"
-  :depends-on ("compression-protocol" "compression-backend-chipz" "rove")
+  :depends-on ("compression-protocol" "compression-protocol/testing" "compression-backend-chipz" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
                (:file "codec-test")
+               (:file "streaming-test")
                (:file "zip-test")
                (:file "tar-test"))
   :perform (test-op (o c)
