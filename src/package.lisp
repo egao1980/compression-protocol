@@ -2,6 +2,8 @@
   (:use #:cl)
   (:nicknames #:stack-compression)
   (:export #:compression-error
+           #:stream-read-available
+           #:octets-ready-p
            #:unsupported-algorithm
            #:compression-limit-exceeded
            #:compression-limit-exceeded-limit

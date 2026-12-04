@@ -77,6 +77,30 @@ COMPRESSION-ERROR."))
   (%translating-chipz-errors ((%algorithm s))
     (read-sequence sequence (%inner s) :start start :end (or end (length sequence)))))
 
+;;; Streaming: LISTEN and STREAM-READ-AVAILABLE return what the input that is
+;;; already there decodes to, so a flushed block reaches the reader before
+;;; the next one arrives.
+
+(defmethod trivial-gray-streams:stream-listen ((s chipz-input-stream))
+  (%translating-chipz-errors ((%algorithm s))
+    (listen (%inner s))))
+
+(defmethod stream-read-available ((s chipz-input-stream) buffer)
+  (%translating-chipz-errors ((%algorithm s))
+    (chipz:read-available (%inner s) buffer)))
+
+;;; chipz refills its input with CHIPZ:READ-AVAILABLE. Its method for streams
+;;; reads a Gray stream one octet at a time; hand a whole-buffer refill to
+;;; STREAM-READ-AVAILABLE, which a source with a bulk read specializes (an
+;;; HTTP body, a decoder below this one).
+(defmethod chipz:read-available
+    ((source trivial-gray-streams:fundamental-binary-input-stream) buffer
+     &key (start 0) end)
+  (if (and (zerop start)
+           (or (null end) (= end (length buffer))))
+      (stream-read-available source buffer)
+      (call-next-method)))
+
 (defmethod close ((s chipz-input-stream) &key abort)
   (close (%inner s) :abort abort)
   (call-next-method))
