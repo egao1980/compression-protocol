@@ -37,12 +37,17 @@ Tar entry names (0.7.0):
 - The reader takes pax `path` / `size` and GNU `L` long names (bsdtar, GNU tar, Python `tarfile`).
 - Zip names that are not ASCII set general-purpose bit 11 (UTF-8). `:bzip2` decompress only (no Lisp compressor). `:xz` stays overlay/unsupported.
 
+ZIP64 (0.8.0):
+
+- The reader takes ZIP64 end records and extra fields (sizes, offsets, entry counts past 16/32 bits), as written by Python's `zipfile`, Info-ZIP and bsdtar.
+- `write-archive-bytes … :zip64` — `:auto` (default) writes ZIP64 records only where a size or offset reaches 4 GiB or there are 65,535+ entries; `t` always; `nil` signals `archive-error` there. Before 0.8.0 the writer masked those values and wrote a corrupt archive.
+
 ## Damaged data
 
 Callers handle one type, `compression-error`, as Python code catches `zlib.error` / `BadZipFile`:
 
 - Data the chipz backend cannot decode signals `compression-error`; `compression-error-cause` is chipz's own condition. This holds for `decompress` (with or without `:max-output`) and for decompressing streams.
-- `open-archive` / `read-entry` on a zip signal `archive-error` (a `compression-error`) for a record that runs past the end of the data, a bad signature, a ZIP64 marker (not supported) or an unsupported method.
+- `open-archive` / `read-entry` on a zip signal `archive-error` (a `compression-error`) for a record that runs past the end of the data, a bad signature, a ZIP64 marker without its extra field or an unsupported method.
 - `read-entry` checks each zip entry's length and CRC-32 against the central directory, as `zipfile` does (`BadZipFile: Bad CRC-32`). A mismatch signals `archive-error` with a `continue` restart that returns the bytes anyway.
 - `read-entry … :max-size N` signals `compression-limit-exceeded` for an entry larger than N bytes, and inflates at most N + 1 bytes even when the header understates the size (zip bombs). Without it, as in `zipfile`, there is no bound.
 - A zip entry name is UTF-8 when it decodes (or when bit 11 says so); otherwise ISO-8859-1, where `zipfile` uses CP437 (encoding-protocol has no CP437 yet: egao1980/encoding-protocol#4).
