@@ -1,15 +1,43 @@
 (in-package #:compression-protocol)
 
-;;; ustar (POSIX.1-1988) read/write. Names ≤100 bytes, or prefix+name.
+;;; ustar (POSIX.1-1988) read/write, plus the POSIX.1-2001 pax `path'
+;;; record. Names are UTF-8 octets: ≤100 bytes in the name field, or a
+;;; ustar prefix (≤155) + "/" + name (≤100); longer names get a pax
+;;; extended header (`:tar') or signal TAR-NAME-ERROR (`:ustar'). The
+;;; reader also takes pax `path'/`size' and GNU `L' long names.
 
 (defclass tar-archive (archive)
   ((bytes :initarg :bytes :reader tar-archive-bytes)
    (entries :initform nil :accessor tar-archive-entry-list)))
 
+(defconstant +tar-name-width+ 100)
+(defconstant +tar-prefix-width+ 155)
+(defconstant +tar-octal-size-max+ #o77777777777
+  "Largest size the 12-byte octal field holds (11 digits).")
+
+;;; Reading
+
+(defun %field-end (bytes start len)
+  "Index of the first NUL in BYTES[START, START+LEN), or START+LEN."
+  (or (position 0 bytes :start start :end (+ start len))
+      (+ start len)))
+
 (defun %ascii-field (bytes start len)
-  (let* ((raw (map 'string #'code-char (subseq bytes start (+ start len))))
-         (nul (position #\Nul raw)))
-    (string-right-trim '(#\Space) (if nul (subseq raw 0 nul) raw))))
+  (let ((raw (map 'string #'code-char
+                  (subseq bytes start (%field-end bytes start len)))))
+    (string-right-trim '(#\Space) raw)))
+
+(defun %tar-decode-name (octets)
+  "OCTETS as UTF-8 (what this writer, bsdtar, GNU tar and Python write),
+else ISO-8859-1, which never fails."
+  (handler-case (encoding-protocol:decode octets :encoding :utf-8 :strict t)
+    (encoding-protocol:encoding-error ()
+      (encoding-protocol:decode octets :encoding :iso-8859-1))))
+
+(defun %name-field (bytes start len)
+  "A name field: every octet up to the first NUL, full width when there is
+none. Spaces are part of the name."
+  (%tar-decode-name (subseq bytes start (%field-end bytes start len))))
 
 (defun %octal-field (bytes start len)
   (let* ((s (string-trim '(#\Space #\Nul) (%ascii-field bytes start len))))
@@ -26,34 +54,39 @@
     (dotimes (i 512 sum)
       (incf sum (if (<= 148 i 155) 32 (aref header i))))))
 
-(defun %put-ascii (vec start width string)
-  (let* ((octets (encoding-protocol:encode (or string "")))
-         (n (min (length octets) (1- width))))
-    (loop for i below n do (setf (aref vec (+ start i)) (aref octets i)))))
-
-(defun %put-octal (vec start width value)
-  (let ((s (format nil "~v,'0o" (1- width) value)))
-    (when (>= (length s) width)
-      (error 'archive-error :message (format nil "octal field overflow: ~a" value)))
-    (loop for i from 0 below (1- width)
-          do (setf (aref vec (+ start i)) (char-code (char s i))))
-    (setf (aref vec (+ start (1- width))) 0)))
-
 (defun %tar-join-name (prefix name)
   (cond
     ((zerop (length prefix)) name)
     ((zerop (length name)) prefix)
     (t (concatenate 'string prefix "/" name))))
 
-(defun %tar-split-name (name)
-  (let ((name (string-left-trim "/" name)))
-    (if (<= (length name) 100)
-        (values name "")
-        (let ((slash (position #\/ name :end (min (length name) 156) :from-end t)))
-          (if (and slash (< (- (length name) slash 1) 100) (<= slash 155))
-              (values (subseq name (1+ slash)) (subseq name 0 slash))
-              (error 'archive-error
-                     :message (format nil "tar name too long: ~a" name)))))))
+(defun %parse-pax-records (data)
+  "Alist (key . value-octets) of the pax records \"LEN KEY=VALUE\\n\" in DATA."
+  (let ((records '())
+        (pos 0)
+        (end (length data)))
+    (flet ((bad ()
+             (error 'archive-error :message "corrupt tar: bad pax extended header record")))
+      (loop while (and (< pos end) (/= 0 (aref data pos)))
+            do (let* ((space (or (position 32 data :start pos :end end) (bad)))
+                      (len (or (ignore-errors
+                                (parse-integer (map 'string #'code-char
+                                                    (subseq data pos space))))
+                               (bad)))
+                      (rec-end (+ pos len))
+                      (eq (or (and (<= rec-end end)
+                                   (position (char-code #\=) data
+                                             :start (1+ space) :end rec-end))
+                              (bad))))
+                 (unless (and (> len 0) (= 10 (aref data (1- rec-end)))) (bad))
+                 (push (cons (map 'string #'code-char (subseq data (1+ space) eq))
+                             (subseq data (1+ eq) (1- rec-end)))
+                       records)
+                 (setf pos rec-end))))
+    (nreverse records)))
+
+(defun %pax-value (records key)
+  (cdr (assoc key records :test #'string=)))
 
 (defun %open-tar-archive (source)
   (let* ((bytes (if (and (vectorp source) (not (stringp source)))
@@ -62,9 +95,11 @@
          (archive (make-instance 'tar-archive :format :tar :bytes bytes))
          (entries '())
          (off 0)
-         (len (length bytes)))
+         (len (length bytes))
+         (pax '())          ; records of a pending pax `x' header
+         (long-name nil))   ; name of a pending GNU `L' header
     (loop
-      (when (>= (+ off 512) len)
+      (when (> (+ off 512) len)
         (return))
       (when (%zero-block-p bytes off)
         (return))
@@ -74,26 +109,50 @@
         (unless (= sum stored)
           (error 'archive-error
                  :message (format nil "corrupt tar checksum at ~d" off)))
-        (let* ((name (%ascii-field header 0 100))
-               (prefix (%ascii-field header 345 155))
-               (full (%tar-join-name prefix name))
-               (size (%octal-field header 124 12))
-               (mtime (%octal-field header 136 12))
-               (typeflag (code-char (aref header 156)))
-               (dir-p (or (char= typeflag #\5)
-                          (and (plusp (length full))
-                               (char= (char full (1- (length full))) #\/))))
+        (let* ((typeflag (code-char (aref header 156)))
+               (pax-size (%pax-value pax "size"))
+               (size (if pax-size
+                         (or (ignore-errors
+                              (parse-integer (map 'string #'code-char pax-size)))
+                             (error 'archive-error
+                                    :message (format nil "corrupt tar: bad pax size at ~d" off)))
+                         (%octal-field header 124 12)))
                (data-off (+ off 512))
                (padded (* 512 (ceiling size 512))))
-          (push (make-instance 'archive-entry
-                               :name full
-                               :directory-p dir-p
-                               :method 0
-                               :uncompressed-size size
-                               :compressed-size size
-                               :header-offset data-off
-                               :dos-date mtime)
-                entries)
+          (when (> (+ data-off size) len)
+            (error 'archive-error
+                   :message (format nil "corrupt tar: entry at ~d runs past the end of the archive" off)))
+          (case typeflag
+            (#\x (setf pax (%parse-pax-records (subseq bytes data-off (+ data-off size)))))
+            (#\L (setf long-name
+                       (%tar-decode-name
+                        (subseq bytes data-off (%field-end bytes data-off size)))))
+            ((#\g #\K))
+            (t
+             (let* ((posix-p (and (= (aref header 262) 0)
+                                  (string= "ustar" (%ascii-field header 257 6))))
+                    (pax-path (%pax-value pax "path"))
+                    (full (cond
+                            (pax-path (%tar-decode-name pax-path))
+                            (long-name long-name)
+                            (t (%tar-join-name
+                                (if posix-p (%name-field header 345 155) "")
+                                (%name-field header 0 100)))))
+                    (mtime (%octal-field header 136 12))
+                    (dir-p (or (char= typeflag #\5)
+                               (and (plusp (length full))
+                                    (char= (char full (1- (length full))) #\/)))))
+               (push (make-instance 'archive-entry
+                                    :name full
+                                    :directory-p dir-p
+                                    :method 0
+                                    :uncompressed-size size
+                                    :compressed-size size
+                                    :header-offset data-off
+                                    :dos-date mtime)
+                     entries)
+               (setf pax '()
+                     long-name nil))))
           (incf off (+ 512 padded)))))
     (setf (tar-archive-entry-list archive) (nreverse entries))
     archive))
@@ -124,49 +183,154 @@
                                 (archive-entry-name ent))))
       (subseq bytes off (+ off size)))))
 
-(defun %write-tar-header (out name size typeflag)
-  (multiple-value-bind (base prefix) (%tar-split-name name)
-    (let ((header (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
-      (%put-ascii header 0 100 base)
-      (%put-octal header 100 8 (if (char= typeflag #\5) #o755 #o644))
-      (%put-octal header 108 8 0)
-      (%put-octal header 116 8 0)
-      (%put-octal header 124 12 size)
-      (%put-octal header 136 12 (- (get-universal-time) 2208988800))
-      (loop for i from 148 below 156 do (setf (aref header i) 32))
-      (setf (aref header 156) (char-code typeflag))
-      (%put-ascii header 257 6 "ustar")
-      (setf (aref header 263) (char-code #\0)
-            (aref header 264) (char-code #\0))
-      (%put-ascii header 345 155 prefix)
-      (let* ((sum (%tar-checksum header))
-             (digits (format nil "~6,'0o" sum)))
-        (loop for i from 0 below 6
-              do (setf (aref header (+ 148 i)) (char-code (char digits i))))
-        (setf (aref header 154) 0
-              (aref header 155) 32))
-      (loop for b across header do (vector-push-extend b out)))))
+;;; Writing
 
-(defun %write-tar-bytes (entries)
+(defun %utf-8-octets (string)
+  (encoding-protocol:encode string :encoding :utf-8))
+
+(defun %put-octets (vec start octets)
+  (replace vec octets :start1 start))
+
+(defun %put-octal (vec start width value)
+  (let ((s (format nil "~v,'0o" (1- width) value)))
+    (when (>= (length s) width)
+      (error 'archive-error :message (format nil "octal field overflow: ~a" value)))
+    (loop for i from 0 below (1- width)
+          do (setf (aref vec (+ start i)) (char-code (char s i))))
+    (setf (aref vec (+ start (1- width))) 0)))
+
+(defun %tar-name-problem (name)
+  "Why NAME (already stripped of leading slashes) cannot be a tar entry
+name, or NIL."
+  (cond
+    ((zerop (length name)) "the name is empty")
+    ((find #\Nul name) "the name contains NUL")
+    ((find-if (lambda (c) (<= #xD800 (char-code c) #xDFFF)) name)
+     "the name contains a surrogate code point, which UTF-8 cannot encode")))
+
+(defun %tar-ustar-split (octets)
+  "Values NAME-OCTETS PREFIX-OCTETS for a ustar header, or NIL when OCTETS
+fit neither the name field nor prefix + \"/\" + name. Splits at the last
+\"/\" that leaves a prefix ≤155 bytes, as GNU tar and Python do."
+  (let ((n (length octets))
+        (slash (char-code #\/)))
+    (if (<= n +tar-name-width+)
+        (values octets #())
+        (let ((i (position slash octets :end (min n (1+ +tar-prefix-width+))
+                                        :from-end t)))
+          (when (and i (plusp i) (< 0 (- n i 1) (1+ +tar-name-width+)))
+            (values (subseq octets (1+ i)) (subseq octets 0 i)))))))
+
+(defun %tar-entry-layout (given dir-p ustar-only)
+  "Values NAME-OCTETS PREFIX-OCTETS PAX-PATH for entry name GIVEN.
+PAX-PATH is the full UTF-8 name when it needs a pax header, else NIL.
+Signals TAR-NAME-ERROR before anything is written; the USE-VALUE restart
+retries with another name."
+  (loop
+    (restart-case
+        (let* ((name (string-left-trim "/" (string given)))
+               (problem (%tar-name-problem name)))
+          (unless problem
+            (when (and dir-p (char/= (char name (1- (length name))) #\/))
+              (setf name (concatenate 'string name "/")))
+            (let ((octets (%utf-8-octets name)))
+              (multiple-value-bind (base prefix) (%tar-ustar-split octets)
+                (cond
+                  (base (return (values base prefix nil)))
+                  ((not ustar-only)
+                   (return (values (%tar-name-stub octets) #() octets)))
+                  (t (setf problem
+                           (format nil "~:d UTF-8 bytes fit neither the ustar ~
+                                        name field (100) nor prefix (155) + name"
+                                   (length octets))))))))
+          (error 'tar-name-error :name given :reason problem))
+      (use-value (new-name)
+        :report "Use another name for this entry."
+        :interactive (lambda ()
+                       (format *query-io* "New entry name: ")
+                       (force-output *query-io*)
+                       (list (read-line *query-io*)))
+        (setf given new-name)))))
+
+(defun %tar-name-stub (octets)
+  "The ustar name field under a pax header: the leading ≤100 bytes, cut on
+a UTF-8 character boundary. Readers without pax support see this."
+  (let ((end (min (length octets) +tar-name-width+)))
+    (when (< end (length octets))
+      (loop while (and (plusp end) (= #b10 (ash (aref octets end) -6)))
+            do (decf end)))
+    (subseq octets 0 end)))
+
+(defun %pax-record (key value-octets)
+  "One pax record: \"LEN KEY=VALUE\\n\", LEN counting itself."
+  (let* ((body (+ 1 (length key) 1 (length value-octets) 1))
+         (len (loop for n = body then (+ body digits)
+                    for digits = (length (princ-to-string n))
+                    until (= (+ body digits) n)
+                    finally (return n))))
+    (concatenate '(vector (unsigned-byte 8))
+                 (%utf-8-octets (format nil "~d ~a=" len key))
+                 value-octets
+                 #(10))))
+
+(defun %push-octets (octets out)
+  (loop for b across octets do (vector-push-extend b out)))
+
+(defun %push-padding (size out)
+  (dotimes (_ (mod (- 512 (mod size 512)) 512)) (vector-push-extend 0 out)))
+
+(defun %write-tar-header (out name prefix size typeflag)
+  "Append a ustar header. NAME and PREFIX are octets that fit their fields."
+  (let ((header (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (%put-octets header 0 name)
+    (%put-octal header 100 8 (if (char= typeflag #\5) #o755 #o644))
+    (%put-octal header 108 8 0)
+    (%put-octal header 116 8 0)
+    (%put-octal header 124 12 size)
+    (%put-octal header 136 12 (- (get-universal-time) 2208988800))
+    (loop for i from 148 below 156 do (setf (aref header i) 32))
+    (setf (aref header 156) (char-code typeflag))
+    (%put-octets header 257 (%utf-8-octets "ustar"))
+    (setf (aref header 263) (char-code #\0)
+          (aref header 264) (char-code #\0))
+    (%put-octets header 345 prefix)
+    (let* ((sum (%tar-checksum header))
+           (digits (format nil "~6,'0o" sum)))
+      (loop for i from 0 below 6
+            do (setf (aref header (+ 148 i)) (char-code (char digits i))))
+      (setf (aref header 154) 0
+            (aref header 155) 32))
+    (%push-octets header out)))
+
+(defun %write-tar-bytes (entries &key ustar-only)
+  "ENTRIES as tar octets. USTAR-ONLY: no pax headers; a name that does not
+fit ustar signals TAR-NAME-ERROR."
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (dolist (pair entries)
       (destructuring-bind (name data) pair
-        (let* ((name (string-left-trim "/" (string name)))
-               (dir-p (or (eq data :directory)
-                          (and (plusp (length name))
-                               (char= (char name (1- (length name))) #\/))))
+        (let* ((dir-p (or (eq data :directory)
+                          (let ((s (string name)))
+                            (and (plusp (length s))
+                                 (char= (char s (1- (length s))) #\/)))))
                (payload (cond
                           (dir-p #())
                           ((stringp data) (encoding-protocol:encode data))
-                          (t (coerce data '(vector (unsigned-byte 8))))))
-               (name (if (and dir-p (or (zerop (length name))
-                                        (char/= (char name (1- (length name))) #\/)))
-                         (concatenate 'string name "/")
-                         name)))
-          (%write-tar-header out name (length payload) (if dir-p #\5 #\0))
-          (loop for b across payload do (vector-push-extend b out))
-          (let ((pad (mod (- 512 (mod (length payload) 512)) 512)))
-            (dotimes (_ pad) (vector-push-extend 0 out))))))
+                          (t (coerce data '(vector (unsigned-byte 8)))))))
+          (when (> (length payload) +tar-octal-size-max+)
+            (error 'archive-error
+                   :message (format nil "tar entry ~a: ~:d bytes exceed the ustar size field"
+                                    name (length payload))))
+          (multiple-value-bind (base prefix pax-path)
+              (%tar-entry-layout name dir-p ustar-only)
+            (when pax-path
+              (let ((records (%pax-record "path" pax-path)))
+                (%write-tar-header out (%utf-8-octets "././@PaxHeader") #()
+                                   (length records) #\x)
+                (%push-octets records out)
+                (%push-padding (length records) out)))
+            (%write-tar-header out base prefix (length payload) (if dir-p #\5 #\0))
+            (%push-octets payload out)
+            (%push-padding (length payload) out)))))
     (dotimes (_ 1024) (vector-push-extend 0 out))
     out))
 
@@ -188,12 +352,14 @@
        (%open-tar-archive (decompress (%source-bytes source) :algorithm :bzip2))))))
 
 (defun write-archive-bytes (entries &key (format :zip))
-  "Build an archive as a byte vector. FORMAT :zip (stored), :tar, or :tar.gz.
-   ENTRIES is a list of (name string-or-octets). :tar.bz2 write is unsupported."
+  "Build an archive as a byte vector. FORMAT :zip (stored), :tar, :ustar or
+   :tar.gz. ENTRIES is a list of (name string-or-octets). :tar.bz2 write is
+   unsupported. Tar names are UTF-8: :tar adds a pax header for a name that
+   ustar cannot hold, :ustar signals TAR-NAME-ERROR for it instead."
   (let ((fmt (%canonical-archive-format format)))
     (ecase fmt
       (:zip (%write-zip-bytes entries))
-      (:tar (%write-tar-bytes entries))
+      (:tar (%write-tar-bytes entries :ustar-only (eq format :ustar)))
       (:tar.gz (compress (%write-tar-bytes entries) :algorithm :gzip))
       (:tar.bz2
        (error 'unsupported-algorithm

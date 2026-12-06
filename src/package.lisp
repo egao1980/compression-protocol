@@ -11,6 +11,9 @@
            #:compression-error-algorithm
            #:compression-error-cause
            #:archive-error
+           #:tar-name-error
+           #:tar-name-error-name
+           #:tar-name-error-reason
 
            #:*compression-backend*
 

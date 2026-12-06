@@ -197,3 +197,19 @@
             (error (e) (push (list i (type-of e) (princ-to-string e)) other))))))
     (ok (null other) (format nil "~d not COMPRESSION-ERROR, first: ~s"
                              (length other) (car (last other))))))
+
+(deftest zip-non-ascii-names-set-the-utf-8-flag
+  "Sibling of compression-protocol#18: a UTF-8 name sets general-purpose
+   bit 11 in the local and central headers, so readers that default to
+   CP437 (Python's zipfile, unzip) decode it as UTF-8."
+  (let* ((bytes (write-archive-bytes '(("café.txt" "1") ("plain.txt" "2"))
+                                     :format :zip))
+         (archive (open-archive bytes :format :zip))
+         (cd (search #(#x50 #x4b 1 2) bytes)))
+    (ok (= #x800 (logior (aref bytes 6) (ash (aref bytes 7) 8))) "local flags")
+    (ok (= #x800 (logior (aref bytes (+ cd 8)) (ash (aref bytes (+ cd 9)) 8)))
+        "central flags")
+    (ok (equal '("café.txt" "plain.txt")
+               (mapcar #'archive-entry-name (archive-entries archive))))
+    (let ((plain (search #(#x50 #x4b 3 4) bytes :start2 4)))
+      (ok (zerop (aref bytes (+ plain 7))) "ASCII name: bit 11 clear"))))

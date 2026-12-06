@@ -249,15 +249,21 @@ BadZipFile (\"Bad CRC-32\"); its CONTINUE restart returns DATA anyway."
     (dolist (pair entries)
       (destructuring-bind (name data) pair
         (let* ((name (string-left-trim "/" (string name)))
-               (name-octets (encoding-protocol:encode name))
+               (name-octets (encoding-protocol:encode name :encoding :utf-8))
+               ;; APPNOTE 4.4.4 bit 11: the name is UTF-8 (unset = CP437).
+               (flags (if (every (lambda (c) (< (char-code c) 128)) name) 0 #x800))
                (payload (if (stringp data)
                             (encoding-protocol:encode data)
                             (coerce data '(vector (unsigned-byte 8)))))
                (crc (%crc32 payload))
                (local-off (length out)))
+          (when (> (length name-octets) #xFFFF)
+            (error 'archive-error
+                   :message (format nil "zip entry name is ~:d bytes; the limit is 65,535"
+                                    (length name-octets))))
           (%put-u32 out +zip-local-sig+)
           (%put-u16 out 20)
-          (%put-u16 out 0)
+          (%put-u16 out flags)
           (%put-u16 out 0)
           (%put-u16 out 0) (%put-u16 out 0)
           (%put-u32 out crc)
@@ -267,14 +273,14 @@ BadZipFile (\"Bad CRC-32\"); its CONTINUE restart returns DATA anyway."
           (%put-u16 out 0)
           (loop for b across name-octets do (vector-push-extend b out))
           (loop for b across payload do (vector-push-extend b out))
-          (push (list name-octets crc (length payload) local-off) centrals))))
+          (push (list name-octets flags crc (length payload) local-off) centrals))))
     (setf centrals (nreverse centrals))
     (let ((cd-off (length out)))
       (dolist (c centrals)
-        (destructuring-bind (name-octets crc size local-off) c
+        (destructuring-bind (name-octets flags crc size local-off) c
           (%put-u32 out +zip-central-sig+)
           (%put-u16 out 20) (%put-u16 out 20)
-          (%put-u16 out 0) (%put-u16 out 0)
+          (%put-u16 out flags) (%put-u16 out 0)
           (%put-u16 out 0) (%put-u16 out 0)
           (%put-u32 out crc)
           (%put-u32 out size) (%put-u32 out size)
