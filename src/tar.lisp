@@ -351,14 +351,17 @@ fit ustar signals TAR-NAME-ERROR."
       (:tar.bz2
        (%open-tar-archive (decompress (%source-bytes source) :algorithm :bzip2))))))
 
-(defun write-archive-bytes (entries &key (format :zip))
+(defun write-archive-bytes (entries &key (format :zip) (zip64 :auto))
   "Build an archive as a byte vector. FORMAT :zip (stored), :tar, :ustar or
    :tar.gz. ENTRIES is a list of (name string-or-octets). :tar.bz2 write is
    unsupported. Tar names are UTF-8: :tar adds a pax header for a name that
-   ustar cannot hold, :ustar signals TAR-NAME-ERROR for it instead."
+   ustar cannot hold, :ustar signals TAR-NAME-ERROR for it instead.
+   ZIP64 (zip only): :auto writes ZIP64 records where a size or offset
+   reaches 4 GiB or there are 65,535+ entries; T always; NIL signals
+   ARCHIVE-ERROR there instead."
   (let ((fmt (%canonical-archive-format format)))
     (ecase fmt
-      (:zip (%write-zip-bytes entries))
+      (:zip (%write-zip-bytes entries :zip64 zip64))
       (:tar (%write-tar-bytes entries :ustar-only (eq format :ustar)))
       (:tar.gz (compress (%write-tar-bytes entries) :algorithm :gzip))
       (:tar.bz2

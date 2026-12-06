@@ -5,6 +5,18 @@
 (defparameter +zip-local-sig+ #x04034b50)
 (defparameter +zip-central-sig+ #x02014b50)
 (defparameter +zip-eocd-sig+ #x06054b50)
+(defparameter +zip64-eocd-sig+ #x06064b50)
+(defparameter +zip64-locator-sig+ #x07064b50)
+(defparameter +zip64-extra-id+ #x0001)
+
+(defvar *%zip64-limit* #xFFFFFFFF
+  "A size or offset at or past this needs ZIP64 (APPNOTE 4.4.8: #xFFFFFFFF
+in a 4-byte field means \"see the ZIP64 extra field\"). Tests lower it to
+exercise the >4 GiB paths on small archives, as Python's tests patch
+zipfile.ZIP64_LIMIT.")
+
+(defconstant +zip64-count-limit+ #xFFFF
+  "An entry count at or past this needs the ZIP64 end records.")
 
 (defclass zip-archive (archive)
   ((bytes :initarg :bytes :reader zip-archive-bytes)
@@ -20,15 +32,23 @@
           (ash (aref bytes (+ offset 2)) 16)
           (ash (aref bytes (+ offset 3)) 24)))
 
-(defun %put-u16 (out value)
-  (vector-push-extend (logand value #xff) out)
-  (vector-push-extend (logand (ash value -8) #xff) out))
+(defun %u64 (bytes offset)
+  (logior (%u32 bytes offset)
+          (ash (%u32 bytes (+ offset 4)) 32)))
 
-(defun %put-u32 (out value)
-  (vector-push-extend (logand value #xff) out)
-  (vector-push-extend (logand (ash value -8) #xff) out)
-  (vector-push-extend (logand (ash value -16) #xff) out)
-  (vector-push-extend (logand (ash value -24) #xff) out))
+(defun %put-le (out value width)
+  "Append VALUE as WIDTH little-endian bytes. A value that does not fit is a
+writer bug, never silently masked (#20)."
+  (unless (and (integerp value) (<= 0 value) (< value (ash 1 (* 8 width))))
+    (error 'archive-error
+           :message (format nil "zip field overflow: ~a does not fit in ~d bytes"
+                            value width)))
+  (dotimes (i width)
+    (vector-push-extend (ldb (byte 8 (* 8 i)) value) out)))
+
+(defun %put-u16 (out value) (%put-le out value 2))
+(defun %put-u32 (out value) (%put-le out value 4))
+(defun %put-u64 (out value) (%put-le out value 8))
 
 (defun %read-file-bytes (pathname)
   (with-open-file (s pathname :direction :input :element-type '(unsigned-byte 8)
@@ -97,15 +117,58 @@ ARCHIVE-ERROR (zipfile: BadZipFile)."
                           :message "corrupt zip: end of central directory record runs past the end of the archive"))
                   (t start)))))))
 
+(defun %zip64-end (bytes eocd)
+  "(values count cd-offset) from the ZIP64 end record, when a ZIP64 locator
+sits right before the EOCD at EOCD (as zipfile._EndRecData64 reads it);
+else NIL."
+  (let ((loc (- eocd 20)))
+    (when (and (>= loc 0) (= (%u32 bytes loc) +zip64-locator-sig+))
+      (let ((rec (%u64 bytes (+ loc 8))))
+        (%zip-need bytes rec 56 "ZIP64 end of central directory record")
+        (unless (= (%u32 bytes rec) +zip64-eocd-sig+)
+          (error 'archive-error
+                 :message "corrupt zip: bad ZIP64 end of central directory record"))
+        (values (%u64 bytes (+ rec 32)) (%u64 bytes (+ rec 48)))))))
+
+(defun %zip64-extra-values (bytes start len name wanted)
+  "Read WANTED (a list of booleans: uncompressed size, compressed size,
+offset) 8-byte values from the ZIP64 extra field (id 1) in the extra block
+at START, LEN bytes. One value per true flag, in that order (APPNOTE
+4.5.3). A missing or short field signals ARCHIVE-ERROR."
+  (let ((pos start)
+        (end (+ start len)))
+    (loop while (<= (+ pos 4) end)
+          do (let ((id (%u16 bytes pos))
+                   (size (%u16 bytes (+ pos 2))))
+               (when (= id +zip64-extra-id+)
+                 (let ((need (* 8 (count t wanted))))
+                   (when (or (< size need) (> (+ pos 4 size) end))
+                     (error 'archive-error
+                            :message (format nil "corrupt zip: short ZIP64 extra field for ~a" name)))
+                   (let ((at (+ pos 4)))
+                     (return-from %zip64-extra-values
+                       (mapcar (lambda (w)
+                                 (when w
+                                   (prog1 (%u64 bytes at) (incf at 8))))
+                               wanted)))))
+               (incf pos (+ 4 size))))
+    (error 'archive-error
+           :message (format nil "corrupt zip: ZIP64 marker without a ZIP64 extra field: ~a" name))))
+
 (defun %load-central-directory (archive)
-  "Read ARCHIVE's central directory into its entry list. A record that runs
-past the end of the data, a bad signature or a ZIP64 marker (#xFFFFFFFF
-size or offset) signals ARCHIVE-ERROR."
+  "Read ARCHIVE's central directory into its entry list. ZIP64 end records
+and extra fields are read (APPNOTE 4.3.14, 4.5.3). A record that runs past
+the end of the data, a bad signature or a ZIP64 marker (#xFFFFFFFF size or
+offset) without its extra field signals ARCHIVE-ERROR."
   (let* ((bytes (zip-archive-bytes archive))
          (eocd (%find-eocd bytes))
          (count (%u16 bytes (+ eocd 10)))
          (cd-offset (%u32 bytes (+ eocd 16)))
          (entries '()))
+    (multiple-value-bind (count64 cd-offset64) (%zip64-end bytes eocd)
+      (when count64
+        (setf count count64
+              cd-offset cd-offset64)))
     (let ((off cd-offset))
       (dotimes (_ count)
         (%zip-need bytes off 46 "central directory entry")
@@ -128,9 +191,14 @@ size or offset) signals ARCHIVE-ERROR."
                        (%zip-decode-name bytes (+ off 46) name-len flags)))
                (dir-p (and (plusp (length name))
                            (char= (char name (1- (length name))) #\/))))
-          (when (member #xffffffff (list comp uncomp local-off))
-            (error 'archive-error
-                   :message (format nil "ZIP64 entries are not supported: ~a" name)))
+          (let ((wanted (list (= uncomp #xffffffff) (= comp #xffffffff)
+                              (= local-off #xffffffff))))
+            (when (some #'identity wanted)
+              (destructuring-bind (u c o)
+                  (%zip64-extra-values bytes (+ off 46 name-len) extra-len name wanted)
+                (setf uncomp (or u uncomp)
+                      comp (or c comp)
+                      local-off (or o local-off)))))
           (push (make-instance 'archive-entry
                                :name name
                                :directory-p dir-p
@@ -241,10 +309,35 @@ BadZipFile (\"Bad CRC-32\"); its CONTINUE restart returns DATA anyway."
                                (ash crc -8))))
     (logxor crc #xffffffff)))
 
-(defun %write-zip-bytes (entries)
+(defun %zip64-extra (values)
+  "ZIP64 extended information extra field (id 1) holding VALUES, 8 bytes each."
+  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+    (%put-u16 out +zip64-extra-id+)
+    (%put-u16 out (* 8 (length values)))
+    (dolist (v values out) (%put-u64 out v))))
+
+(defun %zip64-needed (zip64 what value limit)
+  "T when VALUE needs a ZIP64 field: always for ZIP64 T, at LIMIT or past it
+for :AUTO. ZIP64 NIL signals ARCHIVE-ERROR there instead (Python's
+zipfile, allowZip64=False: LargeZipFile)."
+  (cond ((eq zip64 t) t)
+        ((< value limit) nil)
+        ((null zip64)
+         (error 'archive-error
+                :message (format nil "zip ~a ~:d needs ZIP64, which :zip64 nil forbids"
+                                 what value)))
+        (t t)))
+
+(defun %write-zip-bytes (entries &key (zip64 :auto))
   "Build a stored (method 0) ZIP as a byte vector.
-   ENTRIES is a list of (name string-or-octets)."
+   ENTRIES is a list of (name string-or-octets).
+   ZIP64 :AUTO (default) writes ZIP64 extra fields and end records only where
+   a size or offset reaches 4 GiB or the entry count 65,535 (as Python's
+   zipfile). T writes them for every entry. NIL signals ARCHIVE-ERROR where
+   ZIP64 would be needed."
+  (check-type zip64 (member :auto t nil))
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+        (limit *%zip64-limit*)
         (centrals '()))
     (dolist (pair entries)
       (destructuring-bind (name data) pair
@@ -255,46 +348,81 @@ BadZipFile (\"Bad CRC-32\"); its CONTINUE restart returns DATA anyway."
                (payload (if (stringp data)
                             (encoding-protocol:encode data)
                             (coerce data '(vector (unsigned-byte 8)))))
+               (size (length payload))
                (crc (%crc32 payload))
                (local-off (length out)))
           (when (> (length name-octets) #xFFFF)
             (error 'archive-error
                    :message (format nil "zip entry name is ~:d bytes; the limit is 65,535"
                                     (length name-octets))))
-          (%put-u32 out +zip-local-sig+)
-          (%put-u16 out 20)
-          (%put-u16 out flags)
-          (%put-u16 out 0)
-          (%put-u16 out 0) (%put-u16 out 0)
-          (%put-u32 out crc)
-          (%put-u32 out (length payload))
-          (%put-u32 out (length payload))
-          (%put-u16 out (length name-octets))
-          (%put-u16 out 0)
-          (loop for b across name-octets do (vector-push-extend b out))
+          ;; Local header: both sizes in the extra field, or neither (4.5.3).
+          (let* ((big (%zip64-needed zip64 "entry size" size limit))
+                 (extra (if big (%zip64-extra (list size size)) #())))
+            (%put-u32 out +zip-local-sig+)
+            (%put-u16 out (if big 45 20))
+            (%put-u16 out flags)
+            (%put-u16 out 0)
+            (%put-u16 out 0) (%put-u16 out 0)
+            (%put-u32 out crc)
+            (%put-u32 out (if big #xffffffff size))
+            (%put-u32 out (if big #xffffffff size))
+            (%put-u16 out (length name-octets))
+            (%put-u16 out (length extra))
+            (loop for b across name-octets do (vector-push-extend b out))
+            (loop for b across extra do (vector-push-extend b out)))
           (loop for b across payload do (vector-push-extend b out))
-          (push (list name-octets flags crc (length payload) local-off) centrals))))
+          (push (list name-octets flags crc size local-off) centrals))))
     (setf centrals (nreverse centrals))
-    (let ((cd-off (length out)))
+    (let ((cd-off (length out))
+          (count (length centrals)))
       (dolist (c centrals)
         (destructuring-bind (name-octets flags crc size local-off) c
-          (%put-u32 out +zip-central-sig+)
-          (%put-u16 out 20) (%put-u16 out 20)
-          (%put-u16 out flags) (%put-u16 out 0)
-          (%put-u16 out 0) (%put-u16 out 0)
-          (%put-u32 out crc)
-          (%put-u32 out size) (%put-u32 out size)
-          (%put-u16 out (length name-octets))
-          (%put-u16 out 0) (%put-u16 out 0)
-          (%put-u16 out 0) (%put-u16 out 0)
-          (%put-u32 out 0)
-          (%put-u32 out local-off)
-          (loop for b across name-octets do (vector-push-extend b out))))
-      (let ((cd-size (- (length out) cd-off)))
+          ;; Central header: only the fields that overflow go in the extra
+          ;; field, in the order uncompressed, compressed, offset (4.5.3).
+          (let* ((big-size (%zip64-needed zip64 "entry size" size limit))
+                 (big-off (%zip64-needed zip64 "entry offset" local-off limit))
+                 (extra (if (or big-size big-off)
+                            (%zip64-extra (append (and big-size (list size size))
+                                                  (and big-off (list local-off))))
+                            #()))
+                 (version (if (or big-size big-off) 45 20)))
+            (%put-u32 out +zip-central-sig+)
+            (%put-u16 out version) (%put-u16 out version)
+            (%put-u16 out flags) (%put-u16 out 0)
+            (%put-u16 out 0) (%put-u16 out 0)
+            (%put-u32 out crc)
+            (%put-u32 out (if big-size #xffffffff size))
+            (%put-u32 out (if big-size #xffffffff size))
+            (%put-u16 out (length name-octets))
+            (%put-u16 out (length extra)) (%put-u16 out 0)
+            (%put-u16 out 0) (%put-u16 out 0)
+            (%put-u32 out 0)
+            (%put-u32 out (if big-off #xffffffff local-off))
+            (loop for b across name-octets do (vector-push-extend b out))
+            (loop for b across extra do (vector-push-extend b out)))))
+      (let* ((cd-size (- (length out) cd-off))
+             (big-count (%zip64-needed zip64 "entry count" count +zip64-count-limit+))
+             (big-size (%zip64-needed zip64 "central directory size" cd-size limit))
+             (big-off (%zip64-needed zip64 "central directory offset" cd-off limit)))
+        (when (or big-count big-size big-off)
+          (let ((rec (length out)))
+            ;; ZIP64 end of central directory record (4.3.14) + locator (4.3.15).
+            (%put-u32 out +zip64-eocd-sig+)
+            (%put-u64 out 44)
+            (%put-u16 out 45) (%put-u16 out 45)
+            (%put-u32 out 0) (%put-u32 out 0)
+            (%put-u64 out count) (%put-u64 out count)
+            (%put-u64 out cd-size)
+            (%put-u64 out cd-off)
+            (%put-u32 out +zip64-locator-sig+)
+            (%put-u32 out 0)
+            (%put-u64 out rec)
+            (%put-u32 out 1)))
         (%put-u32 out +zip-eocd-sig+)
         (%put-u16 out 0) (%put-u16 out 0)
-        (%put-u16 out (length centrals)) (%put-u16 out (length centrals))
-        (%put-u32 out cd-size)
-        (%put-u32 out cd-off)
+        (%put-u16 out (if big-count #xffff count))
+        (%put-u16 out (if big-count #xffff count))
+        (%put-u32 out (if big-size #xffffffff cd-size))
+        (%put-u32 out (if big-off #xffffffff cd-off))
         (%put-u16 out 0)))
     out))
