@@ -25,3 +25,14 @@ library's own condition when it wraps one (chipz's DECOMPRESSION-ERROR)."))
   (:documentation "A damaged or unsupported archive: a structure past the end
 of the data, a bad signature, an entry whose CRC-32 or size does not match
 its header."))
+
+(define-condition tar-name-error (archive-error)
+  ((name :initarg :name :reader tar-name-error-name)
+   (reason :initarg :reason :reader tar-name-error-reason))
+  (:report (lambda (c s)
+             (format s "cannot write tar entry name ~s: ~a"
+                     (tar-name-error-name c) (tar-name-error-reason c))))
+  (:documentation "An entry name tar cannot hold: empty, with NUL or a
+surrogate, or (format :ustar) too long for the name and prefix fields.
+Signalled before the entry's header is written, with a USE-VALUE restart
+that takes another name."))

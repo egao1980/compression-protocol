@@ -27,7 +27,15 @@ Codecs + zip archives for [cl-stack](https://github.com/egao1980/cl-stack). HTTP
 
 `decompress … :max-output N` reads through the backend's decompressing stream and signals `compression-limit-exceeded` past N bytes. N is also passed to `make-decompressing-stream-using-algorithm` as `:max-output`, so a backend that allocates up front (Snappy's declared length) can refuse before allocating. Incremental backends (chipz) ignore it.
 
-ZIP method 0 (stored) and 8 (deflate via the codec GFs). ustar read/write; `:tar.gz` / `:tgz` wrap gzip. `:bzip2` decompress only (no Lisp compressor). `:xz` stays overlay/unsupported.
+ZIP method 0 (stored) and 8 (deflate via the codec GFs). ustar read/write; `:tar.gz` / `:tgz` wrap gzip.
+
+Tar entry names (0.7.0):
+
+- Names are UTF-8 bytes, read back as UTF-8 (ISO-8859-1 if not valid UTF-8). A 100-byte name fills the field with no NUL.
+- Over 100 bytes: ustar prefix (≤155) + `/` + name (≤100), split in bytes. Still too long: `:tar` adds a pax `path` record, `:ustar` signals `tar-name-error`.
+- Empty names, NUL or surrogates signal `tar-name-error` before the header is written. `use-value` retries with another name.
+- The reader takes pax `path` / `size` and GNU `L` long names (bsdtar, GNU tar, Python `tarfile`).
+- Zip names that are not ASCII set general-purpose bit 11 (UTF-8). `:bzip2` decompress only (no Lisp compressor). `:xz` stays overlay/unsupported.
 
 ## Damaged data
 

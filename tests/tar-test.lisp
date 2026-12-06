@@ -56,3 +56,114 @@
 
 (deftest xz-still-unsupported
   (ok (signals (decompress #(1 2 3) :algorithm :xz) 'unsupported-algorithm)))
+
+;;; compression-protocol#18: names are sized and split in bytes, written
+;;; full width, read back as UTF-8; names that do not fit ustar get a PAX
+;;; header (:tar) or signal TAR-NAME-ERROR (:ustar).
+
+(defun %tar-names (bytes)
+  (mapcar #'archive-entry-name (archive-entries (open-archive bytes :format :tar))))
+
+(defun %tar-roundtrip (names &key (format :tar))
+  "Write one entry per name (data = the name), read back names and data."
+  (let* ((bytes (write-archive-bytes (mapcar (lambda (n) (list n n)) names)
+                                     :format format))
+         (archive (open-archive bytes :format :tar)))
+    (values (mapcar #'archive-entry-name (archive-entries archive))
+            (mapcar (lambda (n) (encoding-protocol:decode (read-entry archive n)))
+                    names)
+            bytes)))
+
+(deftest-parametrize tar-name-roundtrip-boundaries
+    ((name)
+     ((make-string 99 :initial-element #\a))
+   ((make-string 100 :initial-element #\a))
+   ((make-string 101 :initial-element #\a))
+   ((make-string 300 :initial-element #\a))
+   ((concatenate 'string (make-string 155 :initial-element #\p) "/"
+                 (make-string 100 :initial-element #\n)))
+   ((concatenate 'string (make-string 156 :initial-element #\p) "/"
+                 (make-string 100 :initial-element #\n)))
+   ((format nil "~{~a~^/~}" (loop repeat 40 collect "segment")))
+   ("trailing space ")
+   ("café")
+   ("日本語/ファイル.txt")
+   ((make-string 50 :initial-element #\é))
+   ((make-string 51 :initial-element #\é))
+   ((concatenate 'string (make-string 77 :initial-element #\p) "/"
+                 (make-string 50 :initial-element #\é))))
+  (multiple-value-bind (names data) (%tar-roundtrip (list name))
+    (ok (equal (list name) names) (format nil "~d chars" (length name)))
+    (ok (equal (list name) data))))
+
+(deftest tar-full-width-names-stay-distinct
+  (let* ((stem (make-string 99 :initial-element #\a))
+         (a (concatenate 'string stem "1"))
+         (b (concatenate 'string stem "2")))
+    (multiple-value-bind (names data bytes) (%tar-roundtrip (list a b))
+      (ok (equal (list a b) names))
+      (ok (equal (list a b) data))
+      ;; 100 bytes fit ustar: no PAX header, no NUL in the name field.
+      (ok (= (+ 512 512 512 512 1024) (length bytes)))
+      (ok (= (char-code #\1) (aref bytes 99))))))
+
+(deftest tar-ustar-prefix-split-in-bytes
+  ;; 154 + 1 + 98 bytes: ustar prefix/name, no PAX header.
+  (let* ((name (concatenate 'string (make-string 77 :initial-element #\é) "/"
+                            (make-string 98 :initial-element #\n)))
+         (bytes (write-archive-bytes (list (list name "")) :format :ustar)))
+    (ok (= (+ 512 1024) (length bytes)))
+    (ok (equal (list name) (%tar-names bytes)))))
+
+(deftest tar-ustar-rejects-names-that-do-not-fit
+  (let ((long (make-string 101 :initial-element #\a)))
+    (ok (signals (write-archive-bytes (list (list long "x")) :format :ustar)
+                 'tar-name-error))
+    (ok (signals (write-archive-bytes (list (list long "x")) :format :ustar)
+                 'archive-error))
+    ;; 51 × é = 102 bytes, 51 characters.
+    (ok (signals (write-archive-bytes
+                  (list (list (make-string 51 :initial-element #\é) "x"))
+                  :format :ustar)
+                 'tar-name-error))))
+
+(deftest tar-unrepresentable-names-signal-before-writing
+  (dolist (bad (list "" "/" (format nil "a~cb" #\Nul) (string (code-char #xD800))))
+    (dolist (format '(:tar :ustar))
+      (let ((e (handler-case (progn (write-archive-bytes (list (list bad "x"))
+                                                         :format format)
+                                    nil)
+                 (error (e) e))))
+        (ok (typep e 'tar-name-error) (format nil "~s ~s: ~s" bad format (type-of e)))
+        (ok (and (typep e 'tar-name-error) (equal bad (tar-name-error-name e))))))))
+
+(deftest tar-name-error-use-value-restart
+  (let ((bytes (handler-bind ((tar-name-error
+                                (lambda (c) (use-value "fixed.txt" c))))
+                 (write-archive-bytes
+                  (list (list "ok.txt" "1")
+                        (list (format nil "a~cb" #\Nul) "2"))
+                  :format :tar))))
+    (let ((archive (open-archive bytes :format :tar)))
+      (ok (equal '("ok.txt" "fixed.txt")
+                 (mapcar #'archive-entry-name (archive-entries archive))))
+      (ok (string= "2" (encoding-protocol:decode (read-entry archive "fixed.txt")))))))
+
+(defun %fixture (name)
+  (asdf:system-relative-pathname "compression-protocol/tests"
+                                 (concatenate 'string "tests/fixtures/" name)))
+
+(defparameter *python-names*
+  (list (concatenate 'string "deep/" (make-string 140 :initial-element #\x) "/"
+                     (make-string 120 :initial-element #\y) "/leaf.txt")
+        "café/naïve-ファイル.txt"
+        (make-string 101 :initial-element #\z))
+  "Entries of tests/fixtures/python-{pax,gnu}.tar, written by CPython tarfile.")
+
+(deftest-parametrize tar-reads-foreign-long-names
+    ((fixture) ("python-pax.tar") ("python-gnu.tar"))
+  (let ((archive (open-archive (%fixture fixture) :format :tar)))
+    (ok (equal *python-names* (mapcar #'archive-entry-name (archive-entries archive))))
+    (loop for n in *python-names* for i from 0
+          do (ok (string= (format nil "entry ~d~%" i)
+                          (encoding-protocol:decode (read-entry archive n)))))))
