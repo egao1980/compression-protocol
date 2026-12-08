@@ -1,5 +1,5 @@
 (defsystem "compression-protocol"
-  :version "0.9.0"
+  :version "0.10.0"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
   :author "egao1980"
   :license "MIT"
@@ -32,7 +32,8 @@
                (:file "streaming-test")
                (:file "zip-test")
                (:file "tar-test")
-               (:file "zip64-test"))
+               (:file "zip64-test")
+               (:file "zip-deflate-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
