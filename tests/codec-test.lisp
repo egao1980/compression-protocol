@@ -180,3 +180,14 @@ duration21")
     (ok (equalp text (decompress data :algorithm :deflate)) "in memory")
     (ok (equalp text (decompress data :algorithm :deflate :max-output 100000))
         "bounded: through the decompressing stream")))
+
+(deftest crc32-check-values
+  (flet ((o (s) (map '(vector (unsigned-byte 8)) #'char-code s)))
+    (ok (= 0 (compression-protocol:crc32 (o ""))))
+    (ok (= #xCBF43926 (compression-protocol:crc32 (o "123456789"))))
+    (ok (= #x414FA339 (compression-protocol:crc32
+                       (o "The quick brown fox jumps over the lazy dog"))))
+    (ok (= #xCBF43926 (compression-protocol:crc32
+                       (o "6789") :crc (compression-protocol:crc32 (o "12345")))))
+    (ok (= (compression-protocol:crc32 (o "345"))
+           (compression-protocol:crc32 (o "123456789") :start 2 :end 5)))))

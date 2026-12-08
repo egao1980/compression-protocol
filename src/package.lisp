@@ -2,6 +2,7 @@
   (:use #:cl)
   (:nicknames #:stack-compression)
   (:export #:compression-error
+           #:crc32
            #:stream-read-available
            #:octets-ready-p
            #:unsupported-algorithm

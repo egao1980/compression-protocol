@@ -246,9 +246,9 @@ BadZipFile (\"Bad CRC-32\"); its CONTINUE restart returns DATA anyway."
       (cond ((/= (length data) size)
              (bad (format nil "zip entry ~a is ~:d bytes, its header says ~:d"
                           name (length data) size)))
-            ((/= (%crc32 data) crc)
+            ((/= (crc32 data) crc)
              (bad (format nil "bad CRC-32 for zip entry ~a: #x~8,'0x, header #x~8,'0x"
-                          name (%crc32 data) crc))))
+                          name (crc32 data) crc))))
       data)))
 
 (defmethod read-entry ((archive zip-archive) entry &key max-size)
@@ -282,32 +282,6 @@ BadZipFile (\"Bad CRC-32\"); its CONTINUE restart returns DATA anyway."
              ;; that understates them cannot inflate a bomb into memory.
              (max-size (decompress comp :algorithm :deflate :max-output max-size))
              (t (decompress comp :algorithm :deflate)))))))
-
-(defparameter *crc32-table*
-  (let ((table (make-array 256 :element-type '(unsigned-byte 32))))
-    (dotimes (n 256 table)
-      (let ((c n))
-        (dotimes (_ 8)
-          (setf c (if (oddp c)
-                      (logxor #xedb88320 (ash c -1))
-                      (ash c -1))))
-        (setf (aref table n) c)))))
-
-(defun %crc32 (bytes)
-  "CRC-32 (ISO 3309, as zip and gzip) of the octet vector BYTES."
-  (let ((octets (if (typep bytes '(simple-array (unsigned-byte 8) (*)))
-                    bytes
-                    (coerce bytes '(simple-array (unsigned-byte 8) (*)))))
-        (table *crc32-table*)
-        (crc #xffffffff))
-    (declare (type (simple-array (unsigned-byte 8) (*)) octets)
-             (type (simple-array (unsigned-byte 32) (256)) table)
-             (type (unsigned-byte 32) crc)
-             (optimize speed))
-    (loop for b of-type (unsigned-byte 8) across octets
-          do (setf crc (logxor (aref table (logand (logxor crc b) #xff))
-                               (ash crc -8))))
-    (logxor crc #xffffffff)))
 
 (defun %zip64-extra (values)
   "ZIP64 extended information extra field (id 1) holding VALUES, 8 bytes each."
@@ -349,7 +323,7 @@ zipfile, allowZip64=False: LargeZipFile)."
                             (encoding-protocol:encode data)
                             (coerce data '(vector (unsigned-byte 8)))))
                (size (length payload))
-               (crc (%crc32 payload))
+               (crc (crc32 payload))
                (local-off (length out)))
           (when (> (length name-octets) #xFFFF)
             (error 'archive-error

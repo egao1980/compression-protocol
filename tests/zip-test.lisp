@@ -38,7 +38,7 @@
         (destructuring-bind (name data method) e
           (let ((name-octets (encoding-protocol:encode name))
                 (payload (if (= method 8) (compress data :algorithm :deflate) data))
-                (crc (compression-protocol::%crc32 data))
+                (crc (compression-protocol:crc32 data))
                 (local (length out)))
             (u32 #x04034b50) (u16 20) (u16 0) (u16 method) (u16 0) (u16 0)
             (u32 crc) (u32 (length payload)) (u32 (length data))
