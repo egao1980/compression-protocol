@@ -42,6 +42,8 @@ ZIP64 (0.8.0):
 - The reader takes ZIP64 end records and extra fields (sizes, offsets, entry counts past 16/32 bits), as written by Python's `zipfile`, Info-ZIP and bsdtar.
 - `write-archive-bytes … :zip64` — `:auto` (default) writes ZIP64 records only where a size or offset reaches 4 GiB or there are 65,535+ entries; `t` always; `nil` signals `archive-error` there. Before 0.8.0 the writer masked those values and wrote a corrupt archive.
 
+CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.
+
 ## Damaged data
 
 Callers handle one type, `compression-error`, as Python code catches `zlib.error` / `BadZipFile`:

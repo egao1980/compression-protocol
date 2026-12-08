@@ -1,5 +1,5 @@
 (defsystem "compression-protocol"
-  :version "0.8.0"
+  :version "0.9.0"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
   :author "egao1980"
   :license "MIT"
@@ -12,6 +12,7 @@
                (:file "octet-stream")
                (:file "read-available")
                (:file "protocol")
+               (:file "crc32")
                (:file "zip")
                (:file "tar"))
   :in-order-to ((test-op (test-op "compression-protocol/tests"))))
