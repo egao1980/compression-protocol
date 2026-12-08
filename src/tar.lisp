@@ -351,17 +351,21 @@ fit ustar signals TAR-NAME-ERROR."
       (:tar.bz2
        (%open-tar-archive (decompress (%source-bytes source) :algorithm :bzip2))))))
 
-(defun write-archive-bytes (entries &key (format :zip) (zip64 :auto))
-  "Build an archive as a byte vector. FORMAT :zip (stored), :tar, :ustar or
-   :tar.gz. ENTRIES is a list of (name string-or-octets). :tar.bz2 write is
-   unsupported. Tar names are UTF-8: :tar adds a pax header for a name that
-   ustar cannot hold, :ustar signals TAR-NAME-ERROR for it instead.
-   ZIP64 (zip only): :auto writes ZIP64 records where a size or offset
-   reaches 4 GiB or there are 65,535+ entries; T always; NIL signals
-   ARCHIVE-ERROR there instead."
+(defun write-archive-bytes (entries &key (format :zip) (zip64 :auto)
+                                         (method :stored) (date +dos-epoch+))
+  "Build an archive as a byte vector. FORMAT :zip, :tar, :ustar or :tar.gz.
+   ENTRIES is a list of (name string-or-octets); a zip entry may add
+   :method and :date keys. :tar.bz2 write is unsupported. Tar names are
+   UTF-8: :tar adds a pax header for a name that ustar cannot hold, :ustar
+   signals TAR-NAME-ERROR for it instead.
+   Zip only: METHOD :stored (default) or :deflate (zipfile.ZIP_DEFLATED),
+   DATE a universal time read as UTC (default 1980-01-01 00:00), both
+   archive-wide defaults that an entry's own keys override. ZIP64 :auto
+   writes ZIP64 records where a size or offset reaches 4 GiB or there are
+   65,535+ entries; T always; NIL signals ARCHIVE-ERROR there instead."
   (let ((fmt (%canonical-archive-format format)))
     (ecase fmt
-      (:zip (%write-zip-bytes entries :zip64 zip64))
+      (:zip (%write-zip-bytes entries :zip64 zip64 :method method :date date))
       (:tar (%write-tar-bytes entries :ustar-only (eq format :ustar)))
       (:tar.gz (compress (%write-tar-bytes entries) :algorithm :gzip))
       (:tar.bz2

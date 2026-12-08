@@ -42,6 +42,14 @@ ZIP64 (0.8.0):
 - The reader takes ZIP64 end records and extra fields (sizes, offsets, entry counts past 16/32 bits), as written by Python's `zipfile`, Info-ZIP and bsdtar.
 - `write-archive-bytes … :zip64` — `:auto` (default) writes ZIP64 records only where a size or offset reaches 4 GiB or there are 65,535+ entries; `t` always; `nil` signals `archive-error` there. Before 0.8.0 the writer masked those values and wrote a corrupt archive.
 
+Zip write: deflate and dates (0.10.0):
+
+- `write-archive-bytes … :method :deflate` writes method 8 entries through the deflate backend (zipfile `ZIP_DEFLATED`). Default `:stored`.
+- `:date` is a universal time, read as UTC. Default 1980-01-01 00:00, so output stays deterministic. Odd seconds round down; years outside 1980–2107 signal `archive-error`.
+- Both keys are archive-wide defaults. An entry overrides them: `("a.xml" data :method :stored :date ut)`.
+- `archive-entry-date` reads an entry's DOS date/time back as a universal time (UTC), or NIL when it is not a valid date.
+- Tests: CPython `zipfile` fixture (`tests/fixtures/python_deflate.py`). 5 of 5 entries agree both ways; with `uv` on PATH the tests also run `zipfile` on our output.
+
 CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.
 
 ## Damaged data

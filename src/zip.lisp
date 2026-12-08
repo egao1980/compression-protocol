@@ -302,9 +302,50 @@ zipfile, allowZip64=False: LargeZipFile)."
                                  what value)))
         (t t)))
 
-(defun %write-zip-bytes (entries &key (zip64 :auto))
-  "Build a stored (method 0) ZIP as a byte vector.
-   ENTRIES is a list of (name string-or-octets).
+(defconstant +dos-epoch+ (encode-universal-time 0 0 0 1 1 1980 0)
+  "1980-01-01 00:00 UTC, the earliest DOS date (zipfile's default).")
+
+(defun %dos-date-time (date name)
+  "(values dos-date dos-time) for DATE, a universal time read as UTC. DOS
+time keeps even seconds (odd ones round down, as in zipfile). Years
+outside 1980-2107 signal ARCHIVE-ERROR (zipfile: ValueError)."
+  (check-type date (integer 0))
+  (multiple-value-bind (s mi h d mo y) (decode-universal-time date 0)
+    (unless (<= 1980 y 2107)
+      (error 'archive-error
+             :message (format nil "zip entry ~a: year ~d is outside 1980-2107" name y)))
+    (values (logior (ash (- y 1980) 9) (ash mo 5) d)
+            (logior (ash h 11) (ash mi 5) (floor s 2)))))
+
+(defun archive-entry-date (entry)
+  "ENTRY's DOS date and time as a universal time (UTC), or NIL when they
+are not a valid date (e.g. zero, as zip writers before 0.10.0 left them)."
+  (let ((date (archive-entry-dos-date entry))
+        (time (archive-entry-dos-time entry)))
+    (ignore-errors
+     (encode-universal-time (min 59 (* 2 (ldb (byte 5 0) time)))
+                            (ldb (byte 6 5) time)
+                            (ldb (byte 5 11) time)
+                            (ldb (byte 5 0) date)
+                            (ldb (byte 4 5) date)
+                            (+ 1980 (ldb (byte 7 9) date))
+                            0))))
+
+(defun %zip-method-code (method name)
+  (case method
+    (:stored 0)
+    (:deflate 8)
+    (t (error 'archive-error
+              :message (format nil "zip entry ~a: unsupported method ~s (:stored or :deflate)"
+                               name method)))))
+
+(defun %write-zip-bytes (entries &key (zip64 :auto) (method :stored) (date +dos-epoch+))
+  "Build a ZIP as a byte vector.
+   ENTRIES is a list of (name string-or-octets &key method date).
+   METHOD (:STORED, method 0, or :DEFLATE, method 8 through the deflate
+   backend, as zipfile.ZIP_DEFLATED) and DATE (a universal time, read as
+   UTC) are the archive-wide defaults; an entry's own keys override them.
+   The default date is 1980-01-01 00:00, so output is deterministic.
    ZIP64 :AUTO (default) writes ZIP64 extra fields and end records only where
    a size or offset reaches 4 GiB or the entry count 65,535 (as Python's
    zipfile). T writes them for every entry. NIL signals ARCHIVE-ERROR where
@@ -313,59 +354,69 @@ zipfile, allowZip64=False: LargeZipFile)."
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
         (limit *%zip64-limit*)
         (centrals '()))
-    (dolist (pair entries)
-      (destructuring-bind (name data) pair
+    (dolist (entry entries)
+      (destructuring-bind (name data &key ((:method entry-method) method)
+                                          ((:date entry-date) date))
+          entry
         (let* ((name (string-left-trim "/" (string name)))
                (name-octets (encoding-protocol:encode name :encoding :utf-8))
                ;; APPNOTE 4.4.4 bit 11: the name is UTF-8 (unset = CP437).
                (flags (if (every (lambda (c) (< (char-code c) 128)) name) 0 #x800))
+               (code (%zip-method-code entry-method name))
                (payload (if (stringp data)
                             (encoding-protocol:encode data)
                             (coerce data '(vector (unsigned-byte 8)))))
                (size (length payload))
                (crc (crc32 payload))
+               (body (if (= code 8) (compress payload :algorithm :deflate) payload))
+               (csize (length body))
                (local-off (length out)))
           (when (> (length name-octets) #xFFFF)
             (error 'archive-error
                    :message (format nil "zip entry name is ~:d bytes; the limit is 65,535"
                                     (length name-octets))))
-          ;; Local header: both sizes in the extra field, or neither (4.5.3).
-          (let* ((big (%zip64-needed zip64 "entry size" size limit))
-                 (extra (if big (%zip64-extra (list size size)) #())))
-            (%put-u32 out +zip-local-sig+)
-            (%put-u16 out (if big 45 20))
-            (%put-u16 out flags)
-            (%put-u16 out 0)
-            (%put-u16 out 0) (%put-u16 out 0)
-            (%put-u32 out crc)
-            (%put-u32 out (if big #xffffffff size))
-            (%put-u32 out (if big #xffffffff size))
-            (%put-u16 out (length name-octets))
-            (%put-u16 out (length extra))
-            (loop for b across name-octets do (vector-push-extend b out))
-            (loop for b across extra do (vector-push-extend b out)))
-          (loop for b across payload do (vector-push-extend b out))
-          (push (list name-octets flags crc size local-off) centrals))))
+          (multiple-value-bind (dos-date dos-time) (%dos-date-time entry-date name)
+            ;; Local header: both sizes in the extra field, or neither (4.5.3).
+            (let* ((big (or (%zip64-needed zip64 "entry size" size limit)
+                            (%zip64-needed zip64 "entry compressed size" csize limit)))
+                   (extra (if big (%zip64-extra (list size csize)) #())))
+              (%put-u32 out +zip-local-sig+)
+              (%put-u16 out (if big 45 20))
+              (%put-u16 out flags)
+              (%put-u16 out code)
+              (%put-u16 out dos-time) (%put-u16 out dos-date)
+              (%put-u32 out crc)
+              (%put-u32 out (if big #xffffffff csize))
+              (%put-u32 out (if big #xffffffff size))
+              (%put-u16 out (length name-octets))
+              (%put-u16 out (length extra))
+              (loop for b across name-octets do (vector-push-extend b out))
+              (loop for b across extra do (vector-push-extend b out)))
+            (loop for b across body do (vector-push-extend b out))
+            (push (list name-octets flags code dos-time dos-date crc size csize local-off)
+                  centrals)))))
     (setf centrals (nreverse centrals))
     (let ((cd-off (length out))
           (count (length centrals)))
       (dolist (c centrals)
-        (destructuring-bind (name-octets flags crc size local-off) c
+        (destructuring-bind (name-octets flags code dos-time dos-date crc size csize local-off) c
           ;; Central header: only the fields that overflow go in the extra
           ;; field, in the order uncompressed, compressed, offset (4.5.3).
           (let* ((big-size (%zip64-needed zip64 "entry size" size limit))
+                 (big-csize (%zip64-needed zip64 "entry compressed size" csize limit))
                  (big-off (%zip64-needed zip64 "entry offset" local-off limit))
-                 (extra (if (or big-size big-off)
-                            (%zip64-extra (append (and big-size (list size size))
+                 (extra (if (or big-size big-csize big-off)
+                            (%zip64-extra (append (and big-size (list size))
+                                                  (and big-csize (list csize))
                                                   (and big-off (list local-off))))
                             #()))
-                 (version (if (or big-size big-off) 45 20)))
+                 (version (if (or big-size big-csize big-off) 45 20)))
             (%put-u32 out +zip-central-sig+)
             (%put-u16 out version) (%put-u16 out version)
-            (%put-u16 out flags) (%put-u16 out 0)
-            (%put-u16 out 0) (%put-u16 out 0)
+            (%put-u16 out flags) (%put-u16 out code)
+            (%put-u16 out dos-time) (%put-u16 out dos-date)
             (%put-u32 out crc)
-            (%put-u32 out (if big-size #xffffffff size))
+            (%put-u32 out (if big-csize #xffffffff csize))
             (%put-u32 out (if big-size #xffffffff size))
             (%put-u16 out (length name-octets))
             (%put-u16 out (length extra)) (%put-u16 out 0)

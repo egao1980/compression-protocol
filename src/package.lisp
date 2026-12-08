@@ -39,6 +39,7 @@
            #:archive-entry-uncompressed-size
            #:archive-entry-dos-date
            #:archive-entry-dos-time
+           #:archive-entry-date
 
            #:open-archive
            #:close-archive
