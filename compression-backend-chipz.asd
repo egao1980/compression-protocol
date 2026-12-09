@@ -1,7 +1,7 @@
 (defsystem "compression-backend-chipz"
   :version "0.4.0"
   :description "compression-protocol backend — chipz inflate + salza2 deflate (gzip/zlib/deflate) + bzip2 inflate"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "compression-protocol" "0.6.0") (:version "chipz" "0.8.2") "salza2"
                "trivial-gray-streams")

@@ -1,7 +1,7 @@
 (defsystem "compression-protocol"
   :version "0.10.0"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
-  :author "egao1980"
+  :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("encoding-protocol" "trivial-gray-streams")
   :properties (:cl-repo (:ci (:with ("compression-backend-chipz"))))
