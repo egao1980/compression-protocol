@@ -61,8 +61,7 @@ Callers handle one type, `compression-error`, as Python code catches `zlib.error
 - `read-entry` checks each zip entry's length and CRC-32 against the central directory, as `zipfile` does (`BadZipFile: Bad CRC-32`). A mismatch signals `archive-error` with a `continue` restart that returns the bytes anyway.
 - `read-entry … :max-size N` signals `compression-limit-exceeded` for an entry larger than N bytes, and inflates at most N + 1 bytes even when the header understates the size (zip bombs). Without it, as in `zipfile`, there is no bound.
 - A zip entry name is UTF-8 when it decodes (or when bit 11 says so); otherwise ISO-8859-1, where `zipfile` uses CP437 (encoding-protocol has no CP437 yet: egao1980/encoding-protocol#4).
-
-Known gap: chipz's bzip2 decoder signals plain `simple-error` / `type-error` for most damaged bytes, which the backend does not translate (#8). Raw `:deflate` has no checksum, so chipz may return bytes for damaged data; in a zip the CRC-32 check catches them.
+- Damaged `:bzip2`, `:gzip`, `:zlib` and `:deflate` data fails or decodes as CPython's `bz2` / `zlib` do: 933 of 933 damaged streams agree (truncated, bad magic, bad block and stream CRCs, bad ISIZE, random bit flips; `tests/fixtures/damaged_streams.py`). Needs chipz 0.8.4 (backend 0.4.1). Raw `:deflate` has no checksum, so some damage still decodes to other bytes, as in zlib; in a zip the CRC-32 check catches it.
 
 ## License
 

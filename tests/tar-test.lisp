@@ -36,16 +36,23 @@
   (ok (signals (compress "x" :algorithm :bzip2) 'unsupported-algorithm)))
 
 (deftest bzip2-corrupt-signals-compression-error
-  "compression-protocol#7: bzip2 data chipz reports as damaged (a CHIPZ-ERROR)
-   signals COMPRESSION-ERROR with that condition as its CAUSE. chipz's bzip2
-   decoder signals plain SIMPLE-ERROR / TYPE-ERROR for most damaged bytes
-   instead (compression-protocol#8), so only truncation is checked here."
-  (dolist (end '(20 30))
-    (let ((e (handler-case (progn (decompress (subseq *hello-bz2* 0 end) :algorithm :bzip2) nil)
-               (error (e) e))))
-      (ok (and (typep e 'compression-error)
-               (typep (compression-error-cause e) 'chipz:chipz-error))
-          (format nil "truncated to ~d bytes: ~s" end (type-of e))))))
+  "compression-protocol#7, #8: damaged bzip2 data signals COMPRESSION-ERROR
+   with chipz's condition as its CAUSE: truncated, and each byte after the
+   stream header XORed with #x5A (chipz before 0.8.4 signalled SIMPLE-ERROR /
+   TYPE-ERROR for most of these)."
+  (flet ((check (bad label)
+           (let ((e (handler-case (decompress bad :algorithm :bzip2)
+                      (error (e) e))))
+             (ok (or (equalp e *hello-lf*)
+                     (and (typep e 'compression-error)
+                          (typep (compression-error-cause e) 'chipz:chipz-error)))
+                 (format nil "~a: ~s" label (if (typep e 'condition) (type-of e) e))))))
+    (dolist (end '(20 30))
+      (check (subseq *hello-bz2* 0 end) (format nil "truncated to ~d bytes" end)))
+    (loop for i from 10 below (length *hello-bz2*)
+          do (let ((bad (copy-seq *hello-bz2*)))
+               (setf (aref bad i) (logxor (aref bad i) #x5a))
+               (check bad (format nil "byte ~d XOR #x5A" i))))))
 
 (deftest tar-bz2-open
   (let* ((tar (write-archive-bytes `(("hi.txt" ,*hello-lf*)) :format :tar))
