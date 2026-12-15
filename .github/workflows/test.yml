@@ -10,3 +10,13 @@ on:
 jobs:
   test:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+
+  # chipz has Gray streams on ABCL since 0.8.5 (#27).
+  test-abcl:
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: abcl-bin
+      timeout-minutes: 60

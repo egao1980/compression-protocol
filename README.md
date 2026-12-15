@@ -27,6 +27,8 @@ Codecs + zip archives for [cl-stack](https://github.com/egao1980/cl-stack). HTTP
 
 `decompress … :max-output N` reads through the backend's decompressing stream and signals `compression-limit-exceeded` past N bytes. N is also passed to `make-decompressing-stream-using-algorithm` as `:max-output`, so a backend that allocates up front (Snappy's declared length) can refuse before allocating. Incremental backends (chipz) ignore it.
 
+The chipz backend's decompressing streams (and so bounded `decompress`) work on SBCL, CCL, ECL and ABCL. ABCL needs chipz 0.8.5 (backend 0.4.2); CI runs the suite on ABCL.
+
 ZIP method 0 (stored) and 8 (deflate via the codec GFs). ustar read/write; `:tar.gz` / `:tgz` wrap gzip.
 
 Tar entry names (0.7.0):

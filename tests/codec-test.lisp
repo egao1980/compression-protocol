@@ -45,6 +45,46 @@
       (with-open-file (in path :element-type '(unsigned-byte 8))
         (ok (= 1000000 (length (decompress in :algorithm :zlib :max-output 2000000))))))))
 
+;;; compression-protocol#27: every chipz codec decodes through its
+;;; decompressing stream (bounded DECOMPRESS, MAKE-DECOMPRESSING-STREAM),
+;;; on every Lisp chipz has Gray streams for (ABCL since chipz 0.8.5).
+(defparameter *hello-lf-bz2*
+  (coerce #(66 90 104 57 49 65 89 38 83 89 193 192 128 226 0 0 1 65 0 0 16 2
+            68 160 0 48 205 0 195 70 41 151 23 114 69 56 80 144 193 192 128 226)
+          '(simple-array (unsigned-byte 8) (*))))
+
+(defun %encoded (algorithm octets)
+  (if (eq algorithm :bzip2)
+      *hello-lf-bz2*
+      (compress octets :algorithm algorithm)))
+
+(defun %stream-decode (algorithm encoded)
+  (uiop:with-temporary-file (:stream out :pathname path :element-type '(unsigned-byte 8))
+    (write-sequence encoded out)
+    :close-stream
+    (with-open-file (in path :element-type '(unsigned-byte 8))
+      (let ((stream (make-decompressing-stream in :algorithm algorithm))
+            (buffer (make-array 64 :element-type '(unsigned-byte 8))))
+        (unwind-protect
+             (subseq buffer 0 (read-sequence buffer stream))
+          (close stream))))))
+
+(deftest-parametrize every-codec-decodes-through-its-stream
+    ((algorithm)
+     (:gzip)
+     (:zlib)
+     (:deflate)
+     (:bzip2))
+  (let* ((hello (coerce #(104 101 108 108 111 10) '(simple-array (unsigned-byte 8) (*))))
+         (encoded (%encoded algorithm hello)))
+    (ok (equalp hello (decompress encoded :algorithm algorithm :max-output 6))
+        "bounded decompress")
+    (ok (signals (decompress encoded :algorithm algorithm :max-output 5)
+                 'compression-limit-exceeded)
+        "past the limit")
+    (ok (equalp hello (%stream-decode algorithm encoded))
+        "make-decompressing-stream")))
+
 ;;; A backend that allocates up front sees the limit before reading input.
 (defvar *seen-max-output* :unset)
 
