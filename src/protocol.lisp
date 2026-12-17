@@ -3,7 +3,10 @@
 (defvar *compression-backend* :chipz
   "Hint for which codec implementation is loaded. Methods live on ALGORITHM.")
 
-(defun %ensure-octets (data)
+(defun ensure-octets (data)
+  "DATA as a simple octet vector: an octet vector (copied unless it is
+already simple), a string (UTF-8), or a binary stream (read to its end).
+Anything else signals COMPRESSION-ERROR. Backends coerce their input with it."
   (cond
     ((and (vectorp data) (not (stringp data)))
      (coerce data '(simple-array (unsigned-byte 8) (*))))
@@ -32,8 +35,9 @@
   (:documentation "Backend GF. Pull decompressed bytes from INPUT.
 :MAX-OUTPUT, when given, is the caller's output limit. A backend that must
 allocate up front (e.g. from a declared length) checks it first and signals
-COMPRESSION-LIMIT-EXCEEDED; an incremental backend may ignore it. Every call
-accepts the key, since the default method names it."))
+COMPRESSION-LIMIT-EXCEEDED; an incremental backend may ignore it, since
+MAKE-DECOMPRESSING-STREAM counts the octets read and enforces the limit
+itself. Every call accepts the key, since the default method names it."))
 
 (defmethod compress-using-algorithm (algorithm data &key level)
   (declare (ignore data level))
@@ -78,7 +82,7 @@ decompression bomb then never allocates more than MAX-OUTPUT + 1 bytes."
   (check-type max-output (integer 0))
   (let* ((input (if (streamp data)
                     data
-                    (%octet-input (%ensure-octets data))))
+                    (%octet-input (ensure-octets data))))
          (stream (make-decompressing-stream-using-algorithm algorithm input
                                                             :max-output max-output))
          (out (make-array (min max-output 65536) :element-type '(unsigned-byte 8)
@@ -99,12 +103,73 @@ decompression bomb then never allocates more than MAX-OUTPUT + 1 bytes."
   "Return a binary output stream: writes are compressed into OUTPUT."
   (make-compressing-stream-using-algorithm algorithm output :level level))
 
+;;; MAX-OUTPUT on a stream: a counting wrapper, so every backend honours it.
+
+(defclass limited-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
+  ((inner :initarg :inner :reader %limited-inner)
+   (algorithm :initarg :algorithm :reader %limited-algorithm)
+   (limit :initarg :limit :reader %limited-limit)
+   (count :initform 0 :accessor %limited-count))
+  (:documentation "The octets of INNER, at most LIMIT of them: reading one
+more signals COMPRESSION-LIMIT-EXCEEDED."))
+
+(defun %count-octets (stream n)
+  "Count N more octets read from STREAM, a LIMITED-INPUT-STREAM; past its
+limit, signal COMPRESSION-LIMIT-EXCEEDED. Return N."
+  (when (> (incf (%limited-count stream) n) (%limited-limit stream))
+    (error 'compression-limit-exceeded
+           :algorithm (%limited-algorithm stream)
+           :limit (%limited-limit stream)))
+  n)
+
+(defun %limited-room (stream)
+  "Octets STREAM may still read, plus the one that proves a bomb."
+  (1+ (- (%limited-limit stream) (%limited-count stream))))
+
+(defmethod stream-element-type ((s limited-input-stream)) '(unsigned-byte 8))
+
+(defmethod trivial-gray-streams:stream-read-byte ((s limited-input-stream))
+  (let ((byte (read-byte (%limited-inner s) nil :eof)))
+    (unless (eq byte :eof)
+      (%count-octets s 1))
+    byte))
+
+(defmethod trivial-gray-streams:stream-read-sequence
+    ((s limited-input-stream) sequence start end &key)
+  (let* ((end (min (or end (length sequence)) (+ start (%limited-room s))))
+         (stop (read-sequence sequence (%limited-inner s) :start start :end end)))
+    (%count-octets s (- stop start))
+    stop))
+
+(defmethod trivial-gray-streams:stream-listen ((s limited-input-stream))
+  (octets-ready-p (%limited-inner s)))
+
+(defmethod stream-read-available ((s limited-input-stream) buffer)
+  (let ((room (%limited-room s)))
+    (if (<= (length buffer) room)
+        (%count-octets s (stream-read-available (%limited-inner s) buffer))
+        (let* ((part (make-array room :element-type '(unsigned-byte 8)))
+               (n (stream-read-available (%limited-inner s) part)))
+          (replace buffer part :end2 n)
+          (%count-octets s n)))))
+
+(defmethod close ((s limited-input-stream) &key abort)
+  (close (%limited-inner s) :abort abort)
+  (call-next-method))
+
 (defun make-decompressing-stream (input &key (algorithm :gzip) max-output)
   "Return a binary input stream of decompressed bytes from INPUT.
-MAX-OUTPUT is passed to the backend as its output limit (see
-MAKE-DECOMPRESSING-STREAM-USING-ALGORITHM)."
+MAX-OUTPUT, when given, bounds the decompressed size: reading the octet past
+MAX-OUTPUT signals COMPRESSION-LIMIT-EXCEEDED, whatever the backend. The
+backend sees it too (see MAKE-DECOMPRESSING-STREAM-USING-ALGORITHM)."
   (if max-output
-      (make-decompressing-stream-using-algorithm algorithm input :max-output max-output)
+      (progn
+        (check-type max-output (integer 0))
+        (make-instance 'limited-input-stream
+                       :inner (make-decompressing-stream-using-algorithm
+                               algorithm input :max-output max-output)
+                       :algorithm algorithm
+                       :limit max-output))
       (make-decompressing-stream-using-algorithm algorithm input)))
 
 (defclass archive ()
@@ -124,9 +189,13 @@ MAKE-DECOMPRESSING-STREAM-USING-ALGORITHM)."
 
 (defun archive-entry-p (x) (typep x 'archive-entry))
 
-(defgeneric open-archive (source &key format)
-  (:documentation "Open SOURCE (pathname, namestring, or octet vector) as an archive.
-   FORMAT defaults to :zip."))
+(defgeneric open-archive (source &key format max-size)
+  (:documentation "Open SOURCE (pathname, namestring, octet vector or binary
+   stream) as an archive. FORMAT defaults to :zip. MAX-SIZE, when given,
+   bounds the inflated size of a :tar.gz or :tar.bz2 archive: past it,
+   COMPRESSION-LIMIT-EXCEEDED, without inflating more than MAX-SIZE + 1
+   bytes. Other formats are read as they are and ignore it; bound their
+   entries with READ-ENTRY's MAX-SIZE."))
 
 (defgeneric close-archive (archive)
   (:documentation "Release archive resources. Idempotent."))

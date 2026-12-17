@@ -39,11 +39,36 @@ else ISO-8859-1, which never fails."
 none. Spaces are part of the name."
   (%tar-decode-name (subseq bytes start (%field-end bytes start len))))
 
+(defun %corrupt-tar (format-control &rest args)
+  (error 'archive-error
+         :message (format nil "corrupt tar: ~?" format-control args)))
+
+(defun %digits-value (string radix)
+  "STRING's value as unsigned digits of RADIX, or NIL when it is empty or has
+anything else (a sign, a space, a letter)."
+  (and (plusp (length string))
+       (every (lambda (c) (digit-char-p c radix)) string)
+       (parse-integer string :radix radix)))
+
 (defun %octal-field (bytes start len)
-  (let* ((s (string-trim '(#\Space #\Nul) (%ascii-field bytes start len))))
-    (if (zerop (length s))
-        0
-        (parse-integer s :radix 8))))
+  "The number in a numeric header field: octal digits between spaces and
+NULs (empty is 0), or GNU base-256 (first octet's high bit set, two's
+complement). Anything else signals ARCHIVE-ERROR."
+  (if (logbitp 7 (aref bytes start))
+      (let* ((bits (1- (* 8 len)))
+             (value (ldb (byte bits 0)
+                         (loop with n = 0
+                               for i from start below (+ start len)
+                               do (setf n (logior (ash n 8) (aref bytes i)))
+                               finally (return n)))))
+        (if (logbitp (1- bits) value)
+            (- value (ash 1 bits))
+            value))
+      (let ((s (string-trim '(#\Space #\Nul) (%ascii-field bytes start len))))
+        (if (zerop (length s))
+            0
+            (or (%digits-value s 8)
+                (%corrupt-tar "bad numeric field ~s" s))))))
 
 (defun %zero-block-p (bytes start)
   (loop for i from start below (+ start 512)
@@ -66,19 +91,20 @@ none. Spaces are part of the name."
         (pos 0)
         (end (length data)))
     (flet ((bad ()
-             (error 'archive-error :message "corrupt tar: bad pax extended header record")))
+             (%corrupt-tar "bad pax extended header record")))
       (loop while (and (< pos end) (/= 0 (aref data pos)))
             do (let* ((space (or (position 32 data :start pos :end end) (bad)))
-                      (len (or (ignore-errors
-                                (parse-integer (map 'string #'code-char
-                                                    (subseq data pos space))))
+                      (len (or (%digits-value (map 'string #'code-char
+                                                   (subseq data pos space))
+                                              10)
                                (bad)))
                       (rec-end (+ pos len))
-                      (eq (or (and (<= rec-end end)
+                      (eq (or (and (< (1+ space) rec-end)
+                                   (<= rec-end end)
                                    (position (char-code #\=) data
                                              :start (1+ space) :end rec-end))
                               (bad))))
-                 (unless (and (> len 0) (= 10 (aref data (1- rec-end)))) (bad))
+                 (unless (= 10 (aref data (1- rec-end))) (bad))
                  (push (cons (map 'string #'code-char (subseq data (1+ space) eq))
                              (subseq data (1+ eq) (1- rec-end)))
                        records)
@@ -112,16 +138,14 @@ none. Spaces are part of the name."
         (let* ((typeflag (code-char (aref header 156)))
                (pax-size (%pax-value pax "size"))
                (size (if pax-size
-                         (or (ignore-errors
-                              (parse-integer (map 'string #'code-char pax-size)))
-                             (error 'archive-error
-                                    :message (format nil "corrupt tar: bad pax size at ~d" off)))
+                         (or (%digits-value (map 'string #'code-char pax-size) 10)
+                             (%corrupt-tar "bad pax size at ~d" off))
                          (%octal-field header 124 12)))
                (data-off (+ off 512))
                (padded (* 512 (ceiling size 512))))
-          (when (> (+ data-off size) len)
-            (error 'archive-error
-                   :message (format nil "corrupt tar: entry at ~d runs past the end of the archive" off)))
+          (when (or (minusp size) (> (+ data-off size) len))
+            (%corrupt-tar "entry at ~d has size ~d, past the end of the archive or negative"
+                          off size))
           (case typeflag
             (#\x (setf pax (%parse-pax-records (subseq bytes data-off (+ data-off size)))))
             (#\L (setf long-name
@@ -341,15 +365,16 @@ fit ustar signals TAR-NAME-ERROR."
     ((:tar.gz :tgz) :tar.gz)
     ((:tar.bz2 :tbz2 :tbz) :tar.bz2)))
 
-(defmethod open-archive (source &key (format :zip))
+(defmethod open-archive (source &key (format :zip) max-size)
   (let ((fmt (%canonical-archive-format format)))
-    (ecase fmt
-      (:zip (%open-zip-archive source))
-      (:tar (%open-tar-archive source))
-      (:tar.gz
-       (%open-tar-archive (decompress (%source-bytes source) :algorithm :gzip)))
-      (:tar.bz2
-       (%open-tar-archive (decompress (%source-bytes source) :algorithm :bzip2))))))
+    (flet ((inflated (algorithm)
+             (decompress (%source-bytes source) :algorithm algorithm
+                                                :max-output max-size)))
+      (ecase fmt
+        (:zip (%open-zip-archive source))
+        (:tar (%open-tar-archive source))
+        (:tar.gz (%open-tar-archive (inflated :gzip)))
+        (:tar.bz2 (%open-tar-archive (inflated :bzip2)))))))
 
 (defun write-archive-bytes (entries &key (format :zip) (zip64 :auto)
                                          (method :stored) (date +dos-epoch+))
