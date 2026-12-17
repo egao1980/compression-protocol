@@ -126,11 +126,11 @@
 (defun %gzip-of (&rest strings)
   (apply #'%join (mapcar (lambda (s) (compress s :algorithm :gzip)) strings)))
 
-(defun %stream-text (bytes &key max-output)
+(defun %stream-text (bytes &key max-output (algorithm :gzip))
   (let* ((source (compression-protocol/testing:make-paced-source (list bytes)))
          (stream (if max-output
-                     (make-decompressing-stream source :algorithm :gzip :max-output max-output)
-                     (make-decompressing-stream source :algorithm :gzip)))
+                     (make-decompressing-stream source :algorithm algorithm :max-output max-output)
+                     (make-decompressing-stream source :algorithm algorithm)))
          (out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
          (buf (make-array 7 :element-type '(unsigned-byte 8))))
     (loop for n = (read-sequence buf stream)
@@ -139,7 +139,8 @@
     (map 'string #'code-char out)))
 
 (defun %decoded-text (bytes &rest keys)
-  (map 'string #'code-char (apply #'decompress bytes :algorithm :gzip keys)))
+  ;; KEYS may name another :algorithm: the first one wins
+  (map 'string #'code-char (apply #'decompress bytes (append keys '(:algorithm :gzip)))))
 
 (deftest-parametrize gzip-decodes-every-member
     ((strings)
@@ -177,6 +178,44 @@
     (ok (equalp (%octets-of "world")
                 (compression-protocol/testing:read-available-octets stream)))
     (ok (zerop (length (compression-protocol/testing:read-available-octets stream))))))
+
+;;; compression-protocol#34: every bzip2 stream, nothing after the last.
+;;; tests/fixtures/bzip2-streams.sexp: streams joined end to end and what
+;;; CPython's bz2.decompress makes of them (bzip2_streams.py writes it).
+
+(defparameter *bzip2-streams*
+  (with-open-file (s (%fixture "bzip2-streams.sexp") :external-format :utf-8)
+    (let ((*read-eval* nil)
+          (*package* (find-package '#:compression-protocol/tests)))
+      (read s)))
+  "(:name :hex :python-text) plists.")
+
+(deftest bzip2-decodes-every-stream
+  (dolist (entry *bzip2-streams*)
+    (let ((bytes (%hex-octets (getf entry :hex)))
+          (text (getf entry :python-text))
+          (name (getf entry :name)))
+      (%within-seconds (10)
+        (ok (string= text (%decoded-text bytes :algorithm :bzip2)) (format nil "~A: decompress" name))
+        (ok (string= text (%decoded-text bytes :algorithm :bz2 :max-output 1000))
+            (format nil "~A: decompress :max-output" name))
+        (ok (string= text (%stream-text bytes :algorithm :bzip2)) (format nil "~A: stream" name))
+        (ok (string= text (%stream-text bytes :algorithm :bzip2 :max-output 1000))
+            (format nil "~A: stream :max-output" name))
+        (ok (signals (decompress bytes :algorithm :bzip2 :max-output (1- (length text)))
+                     'compression-limit-exceeded)
+            (format nil "~A: the limit counts every stream" name))))))
+
+(deftest bzip2-trailing-bytes-signal
+  (let* ((two (%hex-octets (getf (first *bzip2-streams*) :hex)))
+         (junk (%join two (coerce #(1 2 3 4 5) '(vector (unsigned-byte 8)))))
+         (zeros (%join two (%zeros 7)))
+         (cut (subseq two 0 (- (length two) 6))))
+    (%within-seconds (10)
+      (dolist (bytes (list junk zeros cut))
+        (ok (signals (decompress bytes :algorithm :bzip2) 'compression-error))
+        (ok (signals (decompress bytes :algorithm :bzip2 :max-output 1000) 'compression-error))
+        (ok (signals (%stream-text bytes :algorithm :bzip2) 'compression-error))))))
 
 ;;; compression-protocol#31: limits on streams and compressed archives
 

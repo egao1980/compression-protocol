@@ -35,6 +35,8 @@ Limits (0.11.0):
 
 gzip members (backend 0.5.0): `decompress` and the decompressing stream return every member of a gzip file (`cat a.gz b.gz`, bgzip), as Python's `gzip` does. Zero padding after the last member is skipped; any other trailing bytes signal `compression-error`.
 
+bzip2 streams (backend 0.5.1): `decompress` and the decompressing stream return every stream of a bzip2 file joined end to end (`cat a.bz2 b.bz2`, pbzip2), as Python's `bz2` does; `:max-output` counts all of them. Trailing bytes that are not a stream (zeros too) signal `compression-error`, where `bzip2` and Python ignore them.
+
 The chipz backend's decompressing streams (and so bounded `decompress`) work on SBCL, CCL, ECL and ABCL. ABCL needs chipz 0.8.5 (backend 0.4.2); CI runs the suite on ABCL.
 
 ZIP method 0 (stored) and 8 (deflate via the codec GFs). ustar read/write; `:tar.gz` / `:tgz` wrap gzip.
