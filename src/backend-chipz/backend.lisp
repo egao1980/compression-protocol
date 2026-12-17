@@ -53,23 +53,30 @@
   `(handler-case (progn ,@body)
      (chipz:chipz-error (c) (%corrupt ,algorithm c))))
 
-;;; gzip: every member (RFC 1952 2.2: `cat a.gz b.gz', bgzip). chipz decodes
-;;; one member and stops, so gzip drives a chipz dstate over its own input
-;;; buffer, where the octets after a member are still at hand. Zero padding
-;;; after a member is skipped, as gzip(1) and Python's gzip do; any other
-;;; octet starts a member, so trailing junk fails its header check.
+;;; gzip and bzip2: every member or stream (RFC 1952 2.2: `cat a.gz b.gz',
+;;; bgzip; pbzip2, `cat a.bz2 b.bz2'). chipz decodes one and stops, so the
+;;; members stream drives a chipz dstate over its own input buffer, where
+;;; the octets after a member are still at hand. gzip: zero padding after a
+;;; member is skipped, as gzip(1) and Python's gzip do. Any other octet
+;;; starts a member, so trailing junk fails its header check (bzip2(1) and
+;;; Python's bz2 ignore junk after a stream; here it signals, #34).
 
 (defun %gzip-p (algorithm)
   (member algorithm '(:gzip :x-gzip)))
 
+(defun %bzip2-p (algorithm)
+  (member algorithm '(:bzip2 :bz2)))
+
 (defun %octet-buffer (n)
   (make-array n :element-type '(unsigned-byte 8)))
 
-(defclass gzip-members-stream (trivial-gray-streams:fundamental-binary-input-stream)
+(defclass members-stream (trivial-gray-streams:fundamental-binary-input-stream)
   ((source :initarg :source :reader %source
            :documentation "The input stream, NIL when all input is in IN.")
    (algorithm :initarg :algorithm :reader %algorithm)
-   (state :initform (chipz:make-dstate 'chipz:gzip) :accessor %state)
+   (format :initarg :format :reader %format
+           :documentation "chipz:gzip or chipz:bzip2.")
+   (state :initarg :state :accessor %state)
    (in :initarg :in :reader %in)
    (in-start :initform 0 :accessor %in-start)
    (in-end :initarg :in-end :accessor %in-end)
@@ -77,14 +84,17 @@
    (out-start :initform 0 :accessor %out-start)
    (out-end :initform 0 :accessor %out-end)
    (ended :initform nil :accessor %ended))
-  (:documentation "Decoded octets of every gzip member in SOURCE (or IN)."))
+  (:documentation "Decoded octets of every gzip member or bzip2 stream in SOURCE (or IN)."))
 
-(defun %gzip-stream (algorithm &key source octets)
-  (make-instance 'gzip-members-stream
-                 :algorithm algorithm
-                 :source source
-                 :in (or octets (%octet-buffer 8192))
-                 :in-end (if octets (length octets) 0)))
+(defun %members-stream (algorithm &key source octets)
+  (let ((format (if (%gzip-p algorithm) 'chipz:gzip 'chipz:bzip2)))
+    (make-instance 'members-stream
+                   :algorithm algorithm
+                   :format format
+                   :state (chipz:make-dstate format)
+                   :source source
+                   :in (or octets (%octet-buffer 8192))
+                   :in-end (if octets (length octets) 0))))
 
 (defun %member-done-p (state)
   (handler-case (chipz:finish-dstate state)
@@ -117,10 +127,12 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
               (return nil))))
     (let ((in (%in s)))
       (if (%member-done-p (%state s))
-          (let ((next (position 0 in :start (%in-start s) :end (%in-end s) :test #'/=)))
+          (let ((next (if (eq (%format s) 'chipz:gzip)
+                          (position 0 in :start (%in-start s) :end (%in-end s) :test #'/=)
+                          (%in-start s))))
             (setf (%in-start s) (or next (%in-end s)))
             (when next
-              (setf (%state s) (chipz:make-dstate 'chipz:gzip))))
+              (setf (%state s) (chipz:make-dstate (%format s)))))
           (multiple-value-bind (consumed produced)
               (chipz:decompress (%out s) (%state s) in
                                 :input-start (%in-start s) :input-end (%in-end s))
@@ -142,9 +154,9 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
     (incf (%out-start s) n)
     (+ start n)))
 
-(defmethod stream-element-type ((s gzip-members-stream)) '(unsigned-byte 8))
+(defmethod stream-element-type ((s members-stream)) '(unsigned-byte 8))
 
-(defmethod trivial-gray-streams:stream-read-byte ((s gzip-members-stream))
+(defmethod trivial-gray-streams:stream-read-byte ((s members-stream))
   (%translating-chipz-errors ((%algorithm s))
     (loop
       (when (%out-ready-p s)
@@ -154,7 +166,7 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
         (return :eof)))))
 
 (defmethod trivial-gray-streams:stream-read-sequence
-    ((s gzip-members-stream) sequence start end &key)
+    ((s members-stream) sequence start end &key)
   (let ((end (or end (length sequence))))
     (%translating-chipz-errors ((%algorithm s))
       (loop while (< start end)
@@ -164,12 +176,12 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
                      (loop-finish))))
       start)))
 
-(defmethod trivial-gray-streams:stream-listen ((s gzip-members-stream))
+(defmethod trivial-gray-streams:stream-listen ((s members-stream))
   (%translating-chipz-errors ((%algorithm s))
     (or (%out-ready-p s)
         (%decode s nil))))
 
-(defmethod stream-read-available ((s gzip-members-stream) buffer)
+(defmethod stream-read-available ((s members-stream) buffer)
   (let ((end (length buffer)))
     (%translating-chipz-errors ((%algorithm s))
       (if (or (zerop end)
@@ -181,13 +193,13 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
                           (not (%decode s nil)))
                 finally (return start))))))
 
-(defmethod close ((s gzip-members-stream) &key abort)
+(defmethod close ((s members-stream) &key abort)
   (when (%source s)
     (close (%source s) :abort abort))
   (call-next-method))
 
-(defun %gzip-decompress (algorithm octets)
-  (let ((s (%gzip-stream algorithm :octets octets))
+(defun %members-decompress (algorithm octets)
+  (let ((s (%members-stream algorithm :octets octets))
         (result (%octet-buffer (max 8192 (* 2 (length octets)))))
         (fill 0))
     (loop while (%decode s t)
@@ -203,12 +215,9 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
 (defun %decompress (algorithm data)
   (let ((octets (ensure-octets data)))
     (%translating-chipz-errors (algorithm)
-      (cond ((member algorithm '(:bzip2 :bz2))
-             (chipz:decompress nil 'chipz:bzip2 octets))
-            ((%gzip-p algorithm)
-             (%gzip-decompress algorithm octets))
-            (t
-             (chipz:decompress nil (%chipz-format algorithm) octets))))))
+      (if (or (%gzip-p algorithm) (%bzip2-p algorithm))
+          (%members-decompress algorithm octets)
+          (chipz:decompress nil (%chipz-format algorithm) octets)))))
 
 (defclass chipz-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
   ((inner :initarg :inner :reader %inner)
@@ -256,16 +265,12 @@ COMPRESSION-ERROR."))
   (call-next-method))
 
 (defun %decompressing-stream (algorithm input)
-  (if (%gzip-p algorithm)
-      (%gzip-stream algorithm :source input)
+  (if (or (%gzip-p algorithm) (%bzip2-p algorithm))
+      (%members-stream algorithm :source input)
       (make-instance 'chipz-input-stream
                      :algorithm algorithm
                      :inner (%translating-chipz-errors (algorithm)
-                              (chipz:make-decompressing-stream
-                               (if (member algorithm '(:bzip2 :bz2))
-                                   'chipz:bzip2
-                                   (%chipz-format algorithm))
-                               input)))))
+                              (chipz:make-decompressing-stream (%chipz-format algorithm) input)))))
 
 (macrolet ((define-chipz-codec (algorithm)
              `(progn

@@ -1,5 +1,5 @@
 (defsystem "compression-backend-chipz"
-  :version "0.5.0"
+  :version "0.5.1"
   :description "compression-protocol backend — chipz inflate + salza2 deflate (gzip/zlib/deflate) + bzip2 inflate"
   :author "Nikolai Matiushev"
   :license "MIT"
