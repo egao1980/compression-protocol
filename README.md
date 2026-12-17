@@ -27,6 +27,14 @@ Codecs + zip archives for [cl-stack](https://github.com/egao1980/cl-stack). HTTP
 
 `decompress … :max-output N` reads through the backend's decompressing stream and signals `compression-limit-exceeded` past N bytes. N is also passed to `make-decompressing-stream-using-algorithm` as `:max-output`, so a backend that allocates up front (Snappy's declared length) can refuse before allocating. Incremental backends (chipz) ignore it.
 
+Limits (0.11.0):
+
+- `make-decompressing-stream … :max-output N` counts the octets read in the protocol, so every backend honours it: reading octet N + 1 signals `compression-limit-exceeded`.
+- `open-archive … :format :tar.gz :max-size N` (also `:tar.bz2`) inflates at most N + 1 bytes before the first header is read, then signals `compression-limit-exceeded`. `:zip` and `:tar` ignore the key; bound their entries with `read-entry … :max-size`.
+- `ensure-octets` coerces octets, a string (UTF-8) or a stream to a simple octet vector; backends use it.
+
+gzip members (backend 0.5.0): `decompress` and the decompressing stream return every member of a gzip file (`cat a.gz b.gz`, bgzip), as Python's `gzip` does. Zero padding after the last member is skipped; any other trailing bytes signal `compression-error`.
+
 The chipz backend's decompressing streams (and so bounded `decompress`) work on SBCL, CCL, ECL and ABCL. ABCL needs chipz 0.8.5 (backend 0.4.2); CI runs the suite on ABCL.
 
 ZIP method 0 (stored) and 8 (deflate via the codec GFs). ustar read/write; `:tar.gz` / `:tgz` wrap gzip.
@@ -60,6 +68,7 @@ Callers handle one type, `compression-error`, as Python code catches `zlib.error
 
 - Data the chipz backend cannot decode signals `compression-error`; `compression-error-cause` is chipz's own condition. This holds for `decompress` (with or without `:max-output`) and for decompressing streams.
 - `open-archive` / `read-entry` on a zip signal `archive-error` (a `compression-error`) for a record that runs past the end of the data, a bad signature, a ZIP64 marker without its extra field or an unsupported method.
+- Tar numeric fields (size, checksum, mtime, pax `size` and record lengths) are unsigned digits only, or GNU base-256; anything else, and a negative size, signals `archive-error` (0.11.0).
 - `read-entry` checks each zip entry's length and CRC-32 against the central directory, as `zipfile` does (`BadZipFile: Bad CRC-32`). A mismatch signals `archive-error` with a `continue` restart that returns the bytes anyway.
 - `read-entry … :max-size N` signals `compression-limit-exceeded` for an entry larger than N bytes, and inflates at most N + 1 bytes even when the header understates the size (zip bombs). Without it, as in `zipfile`, there is no bound.
 - A zip entry name is UTF-8 when it decodes (or when bit 11 says so); otherwise ISO-8859-1, where `zipfile` uses CP437 (encoding-protocol has no CP437 yet: egao1980/encoding-protocol#4).

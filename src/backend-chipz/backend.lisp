@@ -33,7 +33,7 @@
     ((:deflate) *empty-deflate*)))
 
 (defun %compress (algorithm data)
-  (let ((octets (compression-protocol::%ensure-octets data)))
+  (let ((octets (ensure-octets data)))
     (if (zerop (length octets))
         (%empty algorithm)
         (salza2:compress-data octets (%salza-compressor algorithm)))))
@@ -53,12 +53,162 @@
   `(handler-case (progn ,@body)
      (chipz:chipz-error (c) (%corrupt ,algorithm c))))
 
+;;; gzip: every member (RFC 1952 2.2: `cat a.gz b.gz', bgzip). chipz decodes
+;;; one member and stops, so gzip drives a chipz dstate over its own input
+;;; buffer, where the octets after a member are still at hand. Zero padding
+;;; after a member is skipped, as gzip(1) and Python's gzip do; any other
+;;; octet starts a member, so trailing junk fails its header check.
+
+(defun %gzip-p (algorithm)
+  (member algorithm '(:gzip :x-gzip)))
+
+(defun %octet-buffer (n)
+  (make-array n :element-type '(unsigned-byte 8)))
+
+(defclass gzip-members-stream (trivial-gray-streams:fundamental-binary-input-stream)
+  ((source :initarg :source :reader %source
+           :documentation "The input stream, NIL when all input is in IN.")
+   (algorithm :initarg :algorithm :reader %algorithm)
+   (state :initform (chipz:make-dstate 'chipz:gzip) :accessor %state)
+   (in :initarg :in :reader %in)
+   (in-start :initform 0 :accessor %in-start)
+   (in-end :initarg :in-end :accessor %in-end)
+   (out :initform (%octet-buffer 8192) :reader %out)
+   (out-start :initform 0 :accessor %out-start)
+   (out-end :initform 0 :accessor %out-end)
+   (ended :initform nil :accessor %ended))
+  (:documentation "Decoded octets of every gzip member in SOURCE (or IN)."))
+
+(defun %gzip-stream (algorithm &key source octets)
+  (make-instance 'gzip-members-stream
+                 :algorithm algorithm
+                 :source source
+                 :in (or octets (%octet-buffer 8192))
+                 :in-end (if octets (length octets) 0)))
+
+(defun %member-done-p (state)
+  (handler-case (chipz:finish-dstate state)
+    (chipz:premature-end-of-stream () nil)))
+
+(defun %fill-input (s wait)
+  "Refill the empty input buffer of S. WAIT false: only from input the source
+has ready. Return :READY, :PENDING (nothing ready, WAIT false) or :EOF."
+  (let ((source (%source s)))
+    (cond ((null source) :eof)
+          ((and (not wait) (not (octets-ready-p source))) :pending)
+          (t (let ((n (stream-read-available source (%in s))))
+               (setf (%in-start s) 0
+                     (%in-end s) n)
+               (if (zerop n) :eof :ready))))))
+
+(defun %decode (s wait)
+  "Decode into the empty output buffer of S. True when it holds octets now;
+false at the end of the last member, or with WAIT false when no input is
+ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
+  (loop
+    (when (%ended s)
+      (return nil))
+    (when (= (%in-start s) (%in-end s))
+      (ecase (%fill-input s wait)
+        (:ready)
+        (:pending (return nil))
+        (:eof (chipz:finish-dstate (%state s))
+              (setf (%ended s) t)
+              (return nil))))
+    (let ((in (%in s)))
+      (if (%member-done-p (%state s))
+          (let ((next (position 0 in :start (%in-start s) :end (%in-end s) :test #'/=)))
+            (setf (%in-start s) (or next (%in-end s)))
+            (when next
+              (setf (%state s) (chipz:make-dstate 'chipz:gzip))))
+          (multiple-value-bind (consumed produced)
+              (chipz:decompress (%out s) (%state s) in
+                                :input-start (%in-start s) :input-end (%in-end s))
+            (incf (%in-start s) consumed)
+            (setf (%out-start s) 0
+                  (%out-end s) produced)
+            (cond ((plusp produced) (return t))
+                  ((zerop consumed)
+                   ;; Input there and no progress: an error unless the member ended.
+                   (chipz:finish-dstate (%state s)))))))))
+
+(defun %out-ready-p (s)
+  (< (%out-start s) (%out-end s)))
+
+(defun %take-output (s sequence start end)
+  "Copy decoded octets of S into SEQUENCE from START; return the new START."
+  (let ((n (min (- end start) (- (%out-end s) (%out-start s)))))
+    (replace sequence (%out s) :start1 start :start2 (%out-start s) :end2 (+ (%out-start s) n))
+    (incf (%out-start s) n)
+    (+ start n)))
+
+(defmethod stream-element-type ((s gzip-members-stream)) '(unsigned-byte 8))
+
+(defmethod trivial-gray-streams:stream-read-byte ((s gzip-members-stream))
+  (%translating-chipz-errors ((%algorithm s))
+    (loop
+      (when (%out-ready-p s)
+        (return (prog1 (aref (%out s) (%out-start s))
+                  (incf (%out-start s)))))
+      (unless (%decode s t)
+        (return :eof)))))
+
+(defmethod trivial-gray-streams:stream-read-sequence
+    ((s gzip-members-stream) sequence start end &key)
+  (let ((end (or end (length sequence))))
+    (%translating-chipz-errors ((%algorithm s))
+      (loop while (< start end)
+            do (if (%out-ready-p s)
+                   (setf start (%take-output s sequence start end))
+                   (unless (%decode s t)
+                     (loop-finish))))
+      start)))
+
+(defmethod trivial-gray-streams:stream-listen ((s gzip-members-stream))
+  (%translating-chipz-errors ((%algorithm s))
+    (or (%out-ready-p s)
+        (%decode s nil))))
+
+(defmethod stream-read-available ((s gzip-members-stream) buffer)
+  (let ((end (length buffer)))
+    (%translating-chipz-errors ((%algorithm s))
+      (if (or (zerop end)
+              (not (or (%out-ready-p s) (%decode s t))))
+          0
+          (loop with start = 0
+                do (setf start (%take-output s buffer start end))
+                until (or (= start end)
+                          (not (%decode s nil)))
+                finally (return start))))))
+
+(defmethod close ((s gzip-members-stream) &key abort)
+  (when (%source s)
+    (close (%source s) :abort abort))
+  (call-next-method))
+
+(defun %gzip-decompress (algorithm octets)
+  (let ((s (%gzip-stream algorithm :octets octets))
+        (result (%octet-buffer (max 8192 (* 2 (length octets)))))
+        (fill 0))
+    (loop while (%decode s t)
+          do (let ((n (%out-end s)))
+               (when (> (+ fill n) (length result))
+                 (setf result (replace (%octet-buffer (max (+ fill n) (* 2 (length result))))
+                                       result :end2 fill)))
+               (replace result (%out s) :start1 fill :end2 n)
+               (incf fill n)
+               (setf (%out-start s) n)))
+    (subseq result 0 fill)))
+
 (defun %decompress (algorithm data)
-  (let ((octets (compression-protocol::%ensure-octets data)))
+  (let ((octets (ensure-octets data)))
     (%translating-chipz-errors (algorithm)
-      (if (member algorithm '(:bzip2 :bz2))
-          (chipz:decompress nil 'chipz:bzip2 octets)
-          (chipz:decompress nil (%chipz-format algorithm) octets)))))
+      (cond ((member algorithm '(:bzip2 :bz2))
+             (chipz:decompress nil 'chipz:bzip2 octets))
+            ((%gzip-p algorithm)
+             (%gzip-decompress algorithm octets))
+            (t
+             (chipz:decompress nil (%chipz-format algorithm) octets))))))
 
 (defclass chipz-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
   ((inner :initarg :inner :reader %inner)
@@ -106,14 +256,16 @@ COMPRESSION-ERROR."))
   (call-next-method))
 
 (defun %decompressing-stream (algorithm input)
-  (make-instance 'chipz-input-stream
-                 :algorithm algorithm
-                 :inner (%translating-chipz-errors (algorithm)
-                          (chipz:make-decompressing-stream
-                           (if (member algorithm '(:bzip2 :bz2))
-                               'chipz:bzip2
-                               (%chipz-format algorithm))
-                           input))))
+  (if (%gzip-p algorithm)
+      (%gzip-stream algorithm :source input)
+      (make-instance 'chipz-input-stream
+                     :algorithm algorithm
+                     :inner (%translating-chipz-errors (algorithm)
+                              (chipz:make-decompressing-stream
+                               (if (member algorithm '(:bzip2 :bz2))
+                                   'chipz:bzip2
+                                   (%chipz-format algorithm))
+                               input)))))
 
 (macrolet ((define-chipz-codec (algorithm)
              `(progn

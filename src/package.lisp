@@ -46,6 +46,7 @@
            #:archive-entries
            #:read-entry
            #:write-entry
-           #:write-archive-bytes))
+           #:write-archive-bytes
+           #:ensure-octets))
 
 (in-package #:compression-protocol)

@@ -62,7 +62,7 @@ writer bug, never silently masked (#20)."
     ((vector (unsigned-byte 8)) source)
     (pathname (%read-file-bytes source))
     (string (%read-file-bytes (pathname source)))
-    (stream (%ensure-octets source))))
+    (stream (ensure-octets source))))
 
 (defun %zip-decode-name (bytes start len flags)
   "The entry name at START: UTF-8 when general-purpose bit 11 is set in
