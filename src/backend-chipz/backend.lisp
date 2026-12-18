@@ -56,10 +56,12 @@
 ;;; gzip and bzip2: every member or stream (RFC 1952 2.2: `cat a.gz b.gz',
 ;;; bgzip; pbzip2, `cat a.bz2 b.bz2'). chipz decodes one and stops, so the
 ;;; members stream drives a chipz dstate over its own input buffer, where
-;;; the octets after a member are still at hand. gzip: zero padding after a
-;;; member is skipped, as gzip(1) and Python's gzip do. Any other octet
-;;; starts a member, so trailing junk fails its header check (bzip2(1) and
-;;; Python's bz2 ignore junk after a stream; here it signals, #34).
+;;; the octets after a member are still at hand. After a member, octets
+;;; that start with the format's magic (or are the first octets of it, at
+;;; the end) start a member, so a cut or corrupt one signals. gzip: zero
+;;; padding before another member is skipped, as Python's gzip does. Other
+;;; octets are trailing data (#39): SIGNAL-TRAILING-DATA, then the end, as
+;;; gzip(1) and bzip2(1) warn and carry on.
 
 (defun %gzip-p (algorithm)
   (member algorithm '(:gzip :x-gzip)))
@@ -80,6 +82,11 @@
    (in :initarg :in :reader %in)
    (in-start :initform 0 :accessor %in-start)
    (in-end :initarg :in-end :accessor %in-end)
+   (base :initform 0 :accessor %base
+         :documentation "Offset in the whole input of the first octet of IN.")
+   (tail-start :initform nil :accessor %tail-start
+               :documentation "Offset where the octets after the last member start,
+while they are being looked at.")
    (out :initform (%octet-buffer 8192) :reader %out)
    (out-start :initform 0 :accessor %out-start)
    (out-end :initform 0 :accessor %out-end)
@@ -107,9 +114,104 @@ has ready. Return :READY, :PENDING (nothing ready, WAIT false) or :EOF."
     (cond ((null source) :eof)
           ((and (not wait) (not (octets-ready-p source))) :pending)
           (t (let ((n (stream-read-available source (%in s))))
+               (incf (%base s) (%in-end s))
                (setf (%in-start s) 0
                      (%in-end s) n)
                (if (zerop n) :eof :ready))))))
+
+(defun %position (s)
+  "Offset in the whole input of the next octet S decodes."
+  (+ (%base s) (%in-start s)))
+
+(defun %ensure-input (s n wait)
+  "Make the input buffer of S hold N octets from IN-START, reading more from
+the source. :READY, :PENDING (WAIT false, nothing ready) or :EOF (the input
+ends first; what there is stays)."
+  (let ((source (%source s)))
+    (loop while (< (- (%in-end s) (%in-start s)) n)
+          do (cond ((null source) (return :eof))
+                   ((and (not wait) (not (octets-ready-p source))) (return :pending))
+                   (t (let* ((in (%in s))
+                             (start (%in-start s))
+                             (have (- (%in-end s) start)))
+                        (replace in in :start2 start :end2 (%in-end s))
+                        (incf (%base s) start)
+                        (setf (%in-start s) 0
+                              (%in-end s) have)
+                        (let* ((more (%octet-buffer (- (length in) have)))
+                               (k (stream-read-available source more)))
+                          (when (zerop k)
+                            (return :eof))
+                          (replace in more :start1 have :end2 k)
+                          (incf (%in-end s) k)))))
+          finally (return :ready))))
+
+(defun %magic-status (s)
+  "How the octets of S from IN-START compare with the start of a member:
+:MATCH, :PREFIX (fewer octets than the magic, all agreeing) or :MISMATCH.
+gzip: 1F 8B. bzip2: \"BZh\" and a block size digit 1-9."
+  (let* ((in (%in s))
+         (start (%in-start s))
+         (have (- (%in-end s) start))
+         (gzip (eq (%format s) 'chipz:gzip))
+         (size (if gzip 2 4)))
+    (flet ((agrees (i)
+             (let ((octet (aref in (+ start i))))
+               (cond (gzip (= octet (if (zerop i) #x1f #x8b)))
+                     ((< i 3) (= octet (char-code (char "BZh" i))))
+                     (t (<= (char-code #\1) octet (char-code #\9)))))))
+      (loop for i below (min have size)
+            unless (agrees i)
+              do (return :mismatch)
+            finally (return (if (>= have size) :match :prefix))))))
+
+(defun %trailing-end (s)
+  "End S after its last member: signal the octets from TAIL-START to here, if
+any, as trailing data. Return :END."
+  (let ((count (- (%position s) (%tail-start s))))
+    (when (plusp count)
+      (signal-trailing-data (%algorithm s) (%tail-start s)
+                            (min count +trailing-data-count-limit+))))
+  (setf (%tail-start s) nil)
+  :end)
+
+(defun %trailing-junk (s wait)
+  "The octets of S from TAIL-START start no member: count them, reading at
+most +TRAILING-DATA-COUNT-LIMIT+, then %TRAILING-END. :PENDING when WAIT is
+false and they come from a source: only a blocking read counts them."
+  (if (and (%source s) (not wait))
+      :pending
+      (loop
+        (setf (%in-start s) (%in-end s))
+        (when (or (>= (- (%position s) (%tail-start s)) +trailing-data-count-limit+)
+                  (eq (%fill-input s t) :eof))
+          (return (%trailing-end s))))))
+
+(defun %next-member (s wait)
+  "After a member of S ends: :MEMBER when another starts (S has a fresh
+state), :END when the input ends (trailing data signalled), :PENDING (WAIT
+false) when that needs input not ready yet."
+  (let ((gzip (eq (%format s) 'chipz:gzip)))
+    (unless (%tail-start s)
+      (setf (%tail-start s) (%position s)))
+    (loop
+      (when gzip
+        (setf (%in-start s) (or (position 0 (%in s) :start (%in-start s) :end (%in-end s)
+                                                    :test #'/=)
+                                (%in-end s))))
+      (if (= (%in-start s) (%in-end s))
+          (ecase (%fill-input s wait)
+            (:ready)
+            (:pending (return :pending))
+            (:eof (return (%trailing-end s))))
+          (ecase (%ensure-input s (if gzip 2 4) wait)
+            (:pending (return :pending))
+            ((:ready :eof)
+             (when (eq (%magic-status s) :mismatch)
+               (return (%trailing-junk s wait)))
+             (setf (%tail-start s) nil
+                   (%state s) (chipz:make-dstate (%format s)))
+             (return :member)))))))
 
 (defun %decode (s wait)
   "Decode into the empty output buffer of S. True when it holds octets now;
@@ -118,23 +220,22 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
   (loop
     (when (%ended s)
       (return nil))
-    (when (= (%in-start s) (%in-end s))
-      (ecase (%fill-input s wait)
-        (:ready)
-        (:pending (return nil))
-        (:eof (chipz:finish-dstate (%state s))
-              (setf (%ended s) t)
-              (return nil))))
-    (let ((in (%in s)))
-      (if (%member-done-p (%state s))
-          (let ((next (if (eq (%format s) 'chipz:gzip)
-                          (position 0 in :start (%in-start s) :end (%in-end s) :test #'/=)
-                          (%in-start s))))
-            (setf (%in-start s) (or next (%in-end s)))
-            (when next
-              (setf (%state s) (chipz:make-dstate (%format s)))))
+    (if (%member-done-p (%state s))
+        (ecase (%next-member s wait)
+          (:member)
+          (:pending (return nil))
+          (:end (setf (%ended s) t)
+                (return nil)))
+        (progn
+          (when (= (%in-start s) (%in-end s))
+            (ecase (%fill-input s wait)
+              (:ready)
+              (:pending (return nil))
+              (:eof (chipz:finish-dstate (%state s))
+                    (setf (%ended s) t)
+                    (return nil))))
           (multiple-value-bind (consumed produced)
-              (chipz:decompress (%out s) (%state s) in
+              (chipz:decompress (%out s) (%state s) (%in s)
                                 :input-start (%in-start s) :input-end (%in-end s))
             (incf (%in-start s) consumed)
             (setf (%out-start s) 0

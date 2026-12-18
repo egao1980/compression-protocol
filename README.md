@@ -33,9 +33,27 @@ Limits (0.11.0):
 - `open-archive … :format :tar.gz :max-size N` (also `:tar.bz2`) inflates at most N + 1 bytes before the first header is read, then signals `compression-limit-exceeded`. `:zip` and `:tar` ignore the key; bound their entries with `read-entry … :max-size`.
 - `ensure-octets` coerces octets, a string (UTF-8) or a stream to a simple octet vector; backends use it. The old internal `%ensure-octets` stays as an alias until the published backends call `ensure-octets` (0.11.1, #35).
 
-gzip members (backend 0.5.0): `decompress` and the decompressing stream return every member of a gzip file (`cat a.gz b.gz`, bgzip), as Python's `gzip` does. Zero padding after the last member is skipped; any other trailing bytes signal `compression-error`.
+gzip members (backend 0.5.0): `decompress` and the decompressing stream return every member of a gzip file (`cat a.gz b.gz`, bgzip), as Python's `gzip` does. Zero padding between members is skipped. Octets after the last member: see trailing data below.
 
-bzip2 streams (backend 0.5.1): `decompress` and the decompressing stream return every stream of a bzip2 file joined end to end (`cat a.bz2 b.bz2`, pbzip2), as Python's `bz2` does; `:max-output` counts all of them. Trailing bytes that are not a stream (zeros too) signal `compression-error`, where `bzip2` and Python ignore them.
+bzip2 streams (backend 0.5.1): `decompress` and the decompressing stream return every stream of a bzip2 file joined end to end (`cat a.bz2 b.bz2`, pbzip2), as Python's `bz2` does; `:max-output` counts all of them. Octets after the last stream: see trailing data below.
+
+Trailing data (0.12.0, backend 0.6.0, #39): octets after the last gzip member or bzip2 stream that do not start another one (zero padding too) are trailing data. `gzip` and `bzip2` warn and carry on; so does the default here.
+
+- Default (`:trailing-data :warn`): `warn` a `trailing-data-warning`, inside a `continue` restart, then return the decoded data. Unhandled, it prints to `*error-output*`. A `handler-bind` sees it; `muffle-warning` or `continue` return the data with nothing printed. A `handler-case` on `compression-error` does not catch it (it is a warning), so such a caller gets the data.
+- `:trailing-data :error`: signal `trailing-data-error`, a `compression-error`. `:ignore`: return the data, no condition. On `decompress` (with or without `:max-output`) and `make-decompressing-stream`.
+- Readers (on the `trailing-data` mixin of both): `trailing-data-offset` (where the junk starts in the compressed input), `trailing-data-count` (octets seen, at most `+trailing-data-count-limit+`, 65536: an endless source is not read to its end), `trailing-data-algorithm`.
+- Still a hard `compression-error`: a later stream that starts (its magic, or the first octets of it at the end) and is cut short or corrupt.
+- Backends: call `signal-trailing-data` (algorithm, offset, count) and end the output there. The backend GFs' lambda lists do not change; the policy is applied by `decompress` and the stream wrapper.
+
+```lisp
+(handler-bind ((compression-protocol:trailing-data-warning
+                 (lambda (c)
+                   (log-it (compression-protocol:trailing-data-offset c))
+                   (muffle-warning c))))
+  (compression-protocol:decompress bytes :algorithm :bzip2))
+```
+
+Parity (`tests/fixtures/trailing_data.py`, 28 cases): 22 agree with CPython's `bz2` / `gzip.decompress` (data where Python returns data; an error where Python raises and a stream starts). The 6 others are gzip junk after the last member: Python raises `BadGzipFile`, here the default warns and returns the data (`:error` to refuse).
 
 The chipz backend's decompressing streams (and so bounded `decompress`) work on SBCL, CCL, ECL and ABCL. ABCL needs chipz 0.8.5 (backend 0.4.2); CI runs the suite on ABCL.
 
