@@ -77,14 +77,38 @@ itself. Every call accepts the key, since the default method names it."))
    :bzip2 / :bz2 are decompress-only in the chipz backend."
   (compress-using-algorithm algorithm data :level level))
 
-(defun decompress (data &key (algorithm :gzip) max-output)
+(defun %call-with-trailing-data (policy thunk)
+  "THUNK's values, with POLICY (:WARN, :ERROR or :IGNORE) applied to the
+TRAILING-DATA-WARNINGs it signals."
+  (check-type policy (member :warn :error :ignore))
+  (if (eq policy :warn)
+      (funcall thunk)
+      (handler-bind ((trailing-data-warning
+                       (lambda (c)
+                         (if (eq policy :ignore)
+                             (muffle-warning c)
+                             (error 'trailing-data-error
+                                    :algorithm (trailing-data-algorithm c)
+                                    :offset (trailing-data-offset c)
+                                    :octets (trailing-data-count c)
+                                    :cause c)))))
+        (funcall thunk))))
+
+(defun decompress (data &key (algorithm :gzip) max-output (trailing-data :warn))
   "Decompress DATA (octets or stream) with ALGORITHM.
 With MAX-OUTPUT, read through the backend's decompressing stream and stop
 past MAX-OUTPUT bytes, signalling COMPRESSION-LIMIT-EXCEEDED. A
-decompression bomb then never allocates more than MAX-OUTPUT + 1 bytes."
-  (if max-output
-      (%bounded-decompress data algorithm max-output)
-      (decompress-using-algorithm algorithm data)))
+decompression bomb then never allocates more than MAX-OUTPUT + 1 bytes.
+TRAILING-DATA: what octets after the last stream that do not start another
+one do (see TRAILING-DATA). :WARN (default): a TRAILING-DATA-WARNING, then
+the decoded data unless a handler transfers control; :ERROR: a
+TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
+  (%call-with-trailing-data
+   trailing-data
+   (lambda ()
+     (if max-output
+         (%bounded-decompress data algorithm max-output)
+         (decompress-using-algorithm algorithm data)))))
 
 (defun %bounded-decompress (data algorithm max-output)
   (check-type max-output (integer 0))
@@ -165,20 +189,63 @@ limit, signal COMPRESSION-LIMIT-EXCEEDED. Return N."
   (close (%limited-inner s) :abort abort)
   (call-next-method))
 
-(defun make-decompressing-stream (input &key (algorithm :gzip) max-output)
+;;; TRAILING-DATA on a stream: a wrapper whose reads apply the policy, so
+;;; it holds for every backend that calls SIGNAL-TRAILING-DATA.
+
+(defclass trailing-data-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
+  ((inner :initarg :inner :reader %policy-inner)
+   (policy :initarg :policy :reader %policy))
+  (:documentation "The octets of INNER, its TRAILING-DATA-WARNINGs handled by
+POLICY (:ERROR or :IGNORE)."))
+
+(defmacro %with-stream-policy ((stream) &body body)
+  `(%call-with-trailing-data (%policy ,stream) (lambda () ,@body)))
+
+(defmethod stream-element-type ((s trailing-data-input-stream)) '(unsigned-byte 8))
+
+(defmethod trivial-gray-streams:stream-read-byte ((s trailing-data-input-stream))
+  (%with-stream-policy (s)
+                       (read-byte (%policy-inner s) nil :eof)))
+
+(defmethod trivial-gray-streams:stream-read-sequence
+    ((s trailing-data-input-stream) sequence start end &key)
+  (%with-stream-policy (s)
+                       (read-sequence sequence (%policy-inner s) :start start :end (or end (length sequence)))))
+
+(defmethod trivial-gray-streams:stream-listen ((s trailing-data-input-stream))
+  (%with-stream-policy (s)
+                       (octets-ready-p (%policy-inner s))))
+
+(defmethod stream-read-available ((s trailing-data-input-stream) buffer)
+  (%with-stream-policy (s)
+                       (stream-read-available (%policy-inner s) buffer)))
+
+(defmethod close ((s trailing-data-input-stream) &key abort)
+  (close (%policy-inner s) :abort abort)
+  (call-next-method))
+
+(defun make-decompressing-stream (input &key (algorithm :gzip) max-output
+                                          (trailing-data :warn))
   "Return a binary input stream of decompressed bytes from INPUT.
 MAX-OUTPUT, when given, bounds the decompressed size: reading the octet past
 MAX-OUTPUT signals COMPRESSION-LIMIT-EXCEEDED, whatever the backend. The
-backend sees it too (see MAKE-DECOMPRESSING-STREAM-USING-ALGORITHM)."
-  (if max-output
-      (progn
-        (check-type max-output (integer 0))
+backend sees it too (see MAKE-DECOMPRESSING-STREAM-USING-ALGORITHM).
+TRAILING-DATA (:WARN, :ERROR or :IGNORE) as for DECOMPRESS, applied by the
+read that reaches the trailing data."
+  (check-type trailing-data (member :warn :error :ignore))
+  (when max-output
+    (check-type max-output (integer 0)))
+  (let ((stream (if max-output
+                    (make-decompressing-stream-using-algorithm algorithm input
+                                                               :max-output max-output)
+                    (make-decompressing-stream-using-algorithm algorithm input))))
+    (unless (eq trailing-data :warn)
+      (setf stream (make-instance 'trailing-data-input-stream
+                                  :inner stream :policy trailing-data)))
+    (if max-output
         (make-instance 'limited-input-stream
-                       :inner (make-decompressing-stream-using-algorithm
-                               algorithm input :max-output max-output)
-                       :algorithm algorithm
-                       :limit max-output))
-      (make-decompressing-stream-using-algorithm algorithm input)))
+                       :inner stream :algorithm algorithm :limit max-output)
+        stream)))
 
 (defclass archive ()
   ((format :initarg :format :reader archive-format)

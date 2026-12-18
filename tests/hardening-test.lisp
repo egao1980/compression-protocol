@@ -126,11 +126,22 @@
 (defun %gzip-of (&rest strings)
   (apply #'%join (mapcar (lambda (s) (compress s :algorithm :gzip)) strings)))
 
-(defun %stream-text (bytes &key max-output (algorithm :gzip))
-  (let* ((source (compression-protocol/testing:make-paced-source (list bytes)))
+(defun %stream-text (bytes &key max-output (algorithm :gzip) (trailing-data :warn) chunked)
+  "BYTES decoded through the decompressing stream, as a string. CHUNKED:
+the source sends one octet per chunk."
+  (let* ((source (compression-protocol/testing:make-paced-source
+                  (if chunked
+                      (map 'list (lambda (octet)
+                                   (make-array 1 :element-type '(unsigned-byte 8)
+                                                 :initial-element octet))
+                           bytes)
+                      (list bytes))
+                  :released (if chunked (length bytes) 1)))
          (stream (if max-output
-                     (make-decompressing-stream source :algorithm algorithm :max-output max-output)
-                     (make-decompressing-stream source :algorithm algorithm)))
+                     (make-decompressing-stream source :algorithm algorithm :max-output max-output
+                                                       :trailing-data trailing-data)
+                     (make-decompressing-stream source :algorithm algorithm
+                                                       :trailing-data trailing-data)))
          (out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
          (buf (make-array 7 :element-type '(unsigned-byte 8))))
     (loop for n = (read-sequence buf stream)
@@ -154,14 +165,11 @@
     (ok (string= text (%stream-text bytes)) "stream")
     (ok (string= text (%stream-text bytes :max-output 1000)) "stream :max-output")
     (ok (string= text (%decoded-text (%join bytes (make-array 7 :element-type '(unsigned-byte 8)
-                                                                 :initial-element 0))))
-        "zero padding after the last member is skipped")))
+                                                                :initial-element 0))
+                                     :trailing-data :ignore))
+        "zero padding after the last member is dropped (:ignore)")))
 
-(deftest gzip-trailing-junk-signals
-  (let ((junk (%join (%gzip-of "hello ") (coerce #(1 2 3 4 5) '(vector (unsigned-byte 8))))))
-    (ok (signals (decompress junk :algorithm :gzip) 'compression-error))
-    (ok (signals (decompress junk :algorithm :gzip :max-output 1000) 'compression-error))
-    (ok (signals (%stream-text junk) 'compression-error)))
+(deftest gzip-truncated-member-signals
   (let ((cut (%join (%gzip-of "hello ") (subseq (%gzip-of "world") 0 12))))
     (ok (signals (decompress cut :algorithm :gzip) 'compression-error)
         "a truncated second member")))
@@ -206,16 +214,146 @@
                      'compression-limit-exceeded)
             (format nil "~A: the limit counts every stream" name))))))
 
-(deftest bzip2-trailing-bytes-signal
-  (let* ((two (%hex-octets (getf (first *bzip2-streams*) :hex)))
-         (junk (%join two (coerce #(1 2 3 4 5) '(vector (unsigned-byte 8)))))
-         (zeros (%join two (%zeros 7)))
-         (cut (subseq two 0 (- (length two) 6))))
-    (%within-seconds (10)
-      (dolist (bytes (list junk zeros cut))
-        (ok (signals (decompress bytes :algorithm :bzip2) 'compression-error))
-        (ok (signals (decompress bytes :algorithm :bzip2 :max-output 1000) 'compression-error))
-        (ok (signals (%stream-text bytes :algorithm :bzip2) 'compression-error))))))
+;;; compression-protocol#39: octets after the last stream or member that do
+;;; not start one are trailing data: a TRAILING-DATA-WARNING with a CONTINUE
+;;; restart, then the decoded data. tests/fixtures/trailing-data.sexp
+;;; (trailing_data.py): the cases and what CPython's bz2 / gzip make of them.
+
+(defparameter *trailing-data*
+  (with-open-file (s (%fixture "trailing-data.sexp") :external-format :utf-8)
+    (let ((*read-eval* nil)
+          (*package* (find-package '#:compression-protocol/tests)))
+      (read s)))
+  "(:name :algorithm :hex :offset :tail :expect :python-text :python-error) plists.")
+
+(defparameter *trailing-paths* '(:decompress :max-output :stream :chunked-stream)
+  "Every way in: DECOMPRESS, DECOMPRESS :MAX-OUTPUT, the stream with all input
+in one chunk, the stream with one octet per chunk.")
+
+(defun %decode-path (path bytes algorithm &rest keys)
+  "BYTES decoded as a string through PATH (see *TRAILING-PATHS*), with KEYS."
+  (ecase path
+    (:decompress (map 'string #'code-char (apply #'decompress bytes :algorithm algorithm keys)))
+    (:max-output (map 'string #'code-char
+                      (apply #'decompress bytes :algorithm algorithm :max-output 1000 keys)))
+    (:stream (apply #'%stream-text bytes :algorithm algorithm keys))
+    (:chunked-stream (apply #'%stream-text bytes :algorithm algorithm :chunked t keys))))
+
+(defun %trailing-outcome (thunk &key restart)
+  "THUNK's value, or :ERROR when it signals COMPRESSION-ERROR; second value
+the TRAILING-DATA-WARNINGs a HANDLER-BIND saw; third the error. RESTART: the
+restart the handler invokes (CONTINUE, MUFFLE-WARNING); NIL declines, so the
+warning prints to *ERROR-OUTPUT*."
+  (let ((seen '()))
+    (handler-case
+        (handler-bind ((trailing-data-warning
+                         (lambda (c)
+                           (push c seen)
+                           (when restart
+                             (invoke-restart (find-restart restart c))))))
+          (values (funcall thunk) (reverse seen) nil))
+      (compression-error (e) (values :error (reverse seen) e)))))
+
+(defun %trailing-entries (expect)
+  (remove expect *trailing-data* :key (lambda (entry) (getf entry :expect)) :test-not #'eq))
+
+(defun %entry-text (entry)
+  (if (search " two+" (getf entry :name)) "hello world" "hello "))
+
+(deftest trailing-data-warns-and-returns-the-data
+  (%within-seconds (60)
+    (dolist (entry (%trailing-entries :trailing))
+      (destructuring-bind (&key name algorithm hex offset tail python-text &allow-other-keys) entry
+        (let ((bytes (%hex-octets hex))
+              (text (%entry-text entry)))
+          (dolist (path *trailing-paths*)
+            (let ((printed (make-string-output-stream)))
+              (multiple-value-bind (value seen)
+                  (let ((*error-output* printed))
+                    (%trailing-outcome (lambda () (%decode-path path bytes algorithm))))
+                (ok (equal text value) (format nil "~A ~A: the data" name path))
+                (ok (and (= 1 (length seen))
+                         (= offset (trailing-data-offset (first seen)))
+                         (= tail (trailing-data-count (first seen)))
+                         (eq algorithm (trailing-data-algorithm (first seen))))
+                    (format nil "~A ~A: one warning, ~D octets at ~D" name path tail offset))
+                (ok (search "trailing" (get-output-stream-string printed))
+                    (format nil "~A ~A: an unhandled warning prints" name path)))))
+          (when python-text
+            (ok (equal python-text text) (format nil "~A: Python's text" name))))))))
+
+(deftest-parametrize trailing-data-restarts
+    ((restart) ('continue) ('muffle-warning))
+  (%within-seconds (60)
+    (dolist (entry (%trailing-entries :trailing))
+      (destructuring-bind (&key name algorithm hex &allow-other-keys) entry
+        (dolist (path *trailing-paths*)
+          (let ((printed (make-string-output-stream)))
+            (multiple-value-bind (value seen)
+                (let ((*error-output* printed))
+                  (%trailing-outcome (lambda () (%decode-path path (%hex-octets hex) algorithm))
+                                     :restart restart))
+              (ok (and (equal (%entry-text entry) value)
+                       (= 1 (length seen))
+                       (zerop (length (get-output-stream-string printed))))
+                  (format nil "~A ~A: ~(~A~) returns the data, nothing printed"
+                          name path restart)))))))))
+
+(deftest trailing-data-option
+  (%within-seconds (60)
+    (dolist (entry (%trailing-entries :trailing))
+      (destructuring-bind (&key name algorithm hex offset tail &allow-other-keys) entry
+        (dolist (path *trailing-paths*)
+          (multiple-value-bind (value seen error)
+              (%trailing-outcome
+               (lambda () (%decode-path path (%hex-octets hex) algorithm :trailing-data :error)))
+            (ok (and (eq :error value) (null seen)
+                     (typep error 'trailing-data-error)
+                     (= offset (trailing-data-offset error))
+                     (= tail (trailing-data-count error)))
+                (format nil "~A ~A: :error signals TRAILING-DATA-ERROR" name path)))
+          (let ((printed (make-string-output-stream)))
+            (multiple-value-bind (value seen)
+                (let ((*error-output* printed))
+                  (%trailing-outcome
+                   (lambda () (%decode-path path (%hex-octets hex) algorithm :trailing-data :ignore))))
+              (ok (and (equal (%entry-text entry) value) (null seen)
+                       (zerop (length (get-output-stream-string printed))))
+                  (format nil "~A ~A: :ignore returns the data, no condition" name path)))))))
+    (ok (signals (decompress #() :trailing-data :strict) 'type-error) "an unknown policy")))
+
+(deftest trailing-data-cut-stream-still-signals
+  (%within-seconds (60)
+    (dolist (entry (%trailing-entries :error))
+      (destructuring-bind (&key name algorithm hex python-error &allow-other-keys) entry
+        (dolist (path *trailing-paths*)
+          (dolist (policy '(:warn :ignore :error))
+            (multiple-value-bind (value seen error)
+                (%trailing-outcome
+                 (lambda () (%decode-path path (%hex-octets hex) algorithm :trailing-data policy)))
+              (ok (and (eq :error value) (null seen)
+                       (not (typep error 'trailing-data-error)))
+                  (format nil "~A ~A ~S: COMPRESSION-ERROR" name path policy)))))
+        (ok python-error (format nil "~A: Python raises too" name))))))
+
+(deftest trailing-data-count-is-bounded
+  (%within-seconds (60)
+    (dolist (algorithm '(:gzip :bzip2))
+      (let* ((base (if (eq algorithm :gzip)
+                       (compress "hello " :algorithm :gzip)
+                       (%hex-octets (getf (first *bzip2-streams*) :hex))))
+             (bytes (%join base (make-array 200000 :element-type '(unsigned-byte 8)
+                                                   :initial-element #xff))))
+        (dolist (path '(:decompress :max-output :stream))
+          (multiple-value-bind (value seen)
+              (%trailing-outcome (lambda () (%decode-path path bytes algorithm))
+                                 :restart 'muffle-warning)
+            (declare (ignore value))
+            (ok (and (= 1 (length seen))
+                     (= (length base) (trailing-data-offset (first seen)))
+                     (= +trailing-data-count-limit+ (trailing-data-count (first seen))))
+                (format nil "~A ~A: the count stops at ~D" algorithm path
+                        +trailing-data-count-limit+))))))))
 
 ;;; compression-protocol#31: limits on streams and compressed archives
 

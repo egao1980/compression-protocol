@@ -47,6 +47,14 @@
            #:read-entry
            #:write-entry
            #:write-archive-bytes
-           #:ensure-octets))
+           #:ensure-octets
+           #:trailing-data
+           #:trailing-data-warning
+           #:trailing-data-error
+           #:trailing-data-algorithm
+           #:trailing-data-offset
+           #:trailing-data-count
+           #:+trailing-data-count-limit+
+           #:signal-trailing-data))
 
 (in-package #:compression-protocol)
