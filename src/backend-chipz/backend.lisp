@@ -17,6 +17,7 @@
 (defun %chipz-format (algorithm)
   (ecase algorithm
     ((:gzip :x-gzip) 'chipz:gzip)
+    ((:bzip2 :bz2) 'chipz:bzip2)
     ((:zlib) 'chipz:zlib)
     ((:deflate) 'chipz:deflate)))
 
@@ -63,12 +64,6 @@
 ;;; octets are trailing data (#39): SIGNAL-TRAILING-DATA, then the end, as
 ;;; gzip(1) and bzip2(1) warn and carry on.
 
-(defun %gzip-p (algorithm)
-  (member algorithm '(:gzip :x-gzip)))
-
-(defun %bzip2-p (algorithm)
-  (member algorithm '(:bzip2 :bz2)))
-
 (defun %octet-buffer (n)
   (make-array n :element-type '(unsigned-byte 8)))
 
@@ -94,7 +89,7 @@ while they are being looked at.")
   (:documentation "Decoded octets of every gzip member or bzip2 stream in SOURCE (or IN)."))
 
 (defun %members-stream (algorithm &key source octets)
-  (let ((format (if (%gzip-p algorithm) 'chipz:gzip 'chipz:bzip2)))
+  (let ((format (%chipz-format algorithm)))
     (make-instance 'members-stream
                    :algorithm algorithm
                    :format format
@@ -194,6 +189,10 @@ false) when that needs input not ready yet."
   (let ((gzip (eq (%format s) 'chipz:gzip)))
     (unless (%tail-start s)
       (setf (%tail-start s) (%position s)))
+    ;; zlib and raw deflate each carry one stream, even if another
+    ;; compressed stream follows. Count all remaining octets as a suffix.
+    (unless (or gzip (eq (%format s) 'chipz:bzip2))
+      (return-from %next-member (%trailing-junk s wait)))
     (loop
       (when gzip
         (setf (%in-start s) (or (position 0 (%in s) :start (%in-start s) :end (%in-end s)
@@ -313,96 +312,34 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
                (setf (%out-start s) n)))
     (subseq result 0 fill)))
 
-(defun %decompress (algorithm data)
-  (let ((octets (ensure-octets data)))
-    (%translating-chipz-errors (algorithm)
-      (if (or (%gzip-p algorithm) (%bzip2-p algorithm))
-          (%members-decompress algorithm octets)
-          (chipz:decompress nil (%chipz-format algorithm) octets)))))
-
-(defclass chipz-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
-  ((inner :initarg :inner :reader %inner)
-   (algorithm :initarg :algorithm :reader %algorithm))
-  (:documentation "A chipz decompressing stream whose read errors signal
-COMPRESSION-ERROR."))
-
-(defmethod stream-element-type ((s chipz-input-stream)) '(unsigned-byte 8))
-
-(defmethod trivial-gray-streams:stream-read-byte ((s chipz-input-stream))
-  (%translating-chipz-errors ((%algorithm s))
-    (read-byte (%inner s) nil :eof)))
-
-(defmethod trivial-gray-streams:stream-read-sequence
-    ((s chipz-input-stream) sequence start end &key)
-  (%translating-chipz-errors ((%algorithm s))
-    (read-sequence sequence (%inner s) :start start :end (or end (length sequence)))))
-
 ;;; Streaming: LISTEN and STREAM-READ-AVAILABLE return what the input that is
 ;;; already there decodes to, so a flushed block reaches the reader before
 ;;; the next one arrives.
 
-(defmethod trivial-gray-streams:stream-listen ((s chipz-input-stream))
-  (%translating-chipz-errors ((%algorithm s))
-    (listen (%inner s))))
-
-(defmethod stream-read-available ((s chipz-input-stream) buffer)
-  (%translating-chipz-errors ((%algorithm s))
-    (chipz:read-available (%inner s) buffer)))
-
-;;; chipz refills its input with CHIPZ:READ-AVAILABLE. Its method for streams
-;;; reads a Gray stream one octet at a time; hand a whole-buffer refill to
-;;; STREAM-READ-AVAILABLE, which a source with a bulk read specializes (an
-;;; HTTP body, a decoder below this one).
-(defmethod chipz:read-available
-    ((source trivial-gray-streams:fundamental-binary-input-stream) buffer
-     &key (start 0) end)
-  (if (and (zerop start)
-           (or (null end) (= end (length buffer))))
-      (stream-read-available source buffer)
-      (call-next-method)))
-
-(defmethod close ((s chipz-input-stream) &key abort)
-  (close (%inner s) :abort abort)
-  (call-next-method))
-
-(defun %decompressing-stream (algorithm input)
-  (if (or (%gzip-p algorithm) (%bzip2-p algorithm))
-      (%members-stream algorithm :source input)
-      (make-instance 'chipz-input-stream
-                     :algorithm algorithm
-                     :inner (%translating-chipz-errors (algorithm)
-                              (chipz:make-decompressing-stream (%chipz-format algorithm) input)))))
-
-(macrolet ((define-chipz-codec (algorithm)
+(macrolet ((define-reader (algorithm)
              `(progn
-                (defmethod compress-using-algorithm ((algorithm (eql ,algorithm)) data &key level)
-                  (declare (ignore level))
-                  (%compress ,algorithm data))
                 (defmethod decompress-using-algorithm ((algorithm (eql ,algorithm)) data &key)
-                  (%decompress ,algorithm data))
+                  (%translating-chipz-errors (algorithm)
+                    (%members-decompress algorithm (ensure-octets data))))
                 (defmethod make-decompressing-stream-using-algorithm
                     ((algorithm (eql ,algorithm)) input &key)
-                  (%decompressing-stream ,algorithm input))
+                  (%members-stream algorithm :source input))))
+           (define-codec (algorithm)
+             `(progn
+                (define-reader ,algorithm)
+                (defmethod compress-using-algorithm ((algorithm (eql ,algorithm)) data &key level)
+                  (declare (ignore level))
+                  (%compress algorithm data))
                 (defmethod make-compressing-stream-using-algorithm
                     ((algorithm (eql ,algorithm)) output &key level)
                   (declare (ignore level))
-                  (salza2:make-compressing-stream (%salza-compressor ,algorithm) output)))))
-  (define-chipz-codec :gzip)
-  (define-chipz-codec :x-gzip)
-  (define-chipz-codec :zlib)
-  (define-chipz-codec :deflate))
-
-(defmethod decompress-using-algorithm ((algorithm (eql :bzip2)) data &key)
-  (%decompress :bzip2 data))
-
-(defmethod decompress-using-algorithm ((algorithm (eql :bz2)) data &key)
-  (%decompress :bz2 data))
-
-(defmethod make-decompressing-stream-using-algorithm ((algorithm (eql :bzip2)) input &key)
-  (%decompressing-stream :bzip2 input))
-
-(defmethod make-decompressing-stream-using-algorithm ((algorithm (eql :bz2)) input &key)
-  (%decompressing-stream :bz2 input))
+                  (salza2:make-compressing-stream (%salza-compressor algorithm) output)))))
+  (define-codec :gzip)
+  (define-codec :x-gzip)
+  (define-codec :zlib)
+  (define-codec :deflate)
+  (define-reader :bzip2)
+  (define-reader :bz2))
 
 (defun use-chipz-backend ()
   (setf *compression-backend* :chipz)

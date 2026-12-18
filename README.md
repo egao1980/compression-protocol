@@ -39,6 +39,8 @@ bzip2 streams (backend 0.5.1): `decompress` and the decompressing stream return 
 
 Trailing data (0.12.0, backend 0.6.0, #39): octets after the last gzip member or bzip2 stream that do not start another one (zero padding too) are trailing data. `gzip` and `bzip2` warn and carry on; so does the default here.
 
+With `compression-backend-chipz` 0.6.1, the same policy applies after the first zlib or raw deflate stream. Any suffix counts, including zero padding or another compressed stream. Pass `:trailing-data :ignore` for inputs with intentional padding.
+
 - Default (`:trailing-data :warn`): `warn` a `trailing-data-warning`, inside a `continue` restart, then return the decoded data. Unhandled, it prints to `*error-output*`. A `handler-bind` sees it; `muffle-warning` or `continue` return the data with nothing printed. A `handler-case` on `compression-error` does not catch it (it is a warning), so such a caller gets the data.
 - `:trailing-data :error`: signal `trailing-data-error`, a `compression-error`. `:ignore`: return the data, no condition. On `decompress` (with or without `:max-output`) and `make-decompressing-stream`.
 - Readers (on the `trailing-data` mixin of both): `trailing-data-offset` (where the junk starts in the compressed input), `trailing-data-count` (octets seen, at most `+trailing-data-count-limit+`, 65536: an endless source is not read to its end), `trailing-data-algorithm`.

@@ -322,6 +322,43 @@ warning prints to *ERROR-OUTPUT*."
                   (format nil "~A ~A: :ignore returns the data, no condition" name path)))))))
     (ok (signals (decompress #() :trailing-data :strict) 'type-error) "an unknown policy")))
 
+(deftest single-stream-trailing-data
+  (%within-seconds (60)
+    (dolist (algorithm '(:zlib :deflate))
+      (let* ((encoded (compress (%hex-octets "68656c6c6f") :algorithm algorithm))
+             (bytes (concatenate '(vector (unsigned-byte 8)) encoded #(0 1 2 3 4))))
+        (dolist (path *trailing-paths*)
+          (flet ((decode (policy)
+                   (%decode-path path bytes algorithm :trailing-data policy)))
+            (multiple-value-bind (value warnings)
+                (%trailing-outcome (lambda () (decode :warn)) :restart 'muffle-warning)
+              (ok (equal value "hello"))
+              (ok (and (= 1 (length warnings))
+                       (let ((warning (first warnings)))
+                         (and (eq algorithm (trailing-data-algorithm warning))
+                              (= (length encoded) (trailing-data-offset warning))
+                              (= 5 (trailing-data-count warning)))))
+                  (format nil "~A ~A reports the entire suffix" algorithm path)))
+            (ok (signals (decode :error) 'trailing-data-error))
+            (multiple-value-bind (value warnings)
+                (%trailing-outcome (lambda () (decode :ignore)))
+              (ok (and (equal value "hello") (null warnings))))))))))
+
+(deftest raw-deflate-keeps-the-first-trailing-byte
+  ;; Fixed Huffman block ending exactly at byte eight. The ninth byte
+  ;; used to disappear into the decoder's bit buffer.
+  (dolist (path *trailing-paths*)
+    (multiple-value-bind (value warnings error)
+        (%trailing-outcome
+         (lambda ()
+           (%decode-path path (%hex-octets "9b3071d2e4295301ff") :deflate
+                         :trailing-data :error)))
+      (declare (ignore value warnings))
+      (ok (and (typep error 'trailing-data-error)
+               (= 8 (trailing-data-offset error))
+               (= 1 (trailing-data-count error)))
+          (symbol-name path)))))
+
 (deftest trailing-data-cut-stream-still-signals
   (%within-seconds (60)
     (dolist (entry (%trailing-entries :error))
