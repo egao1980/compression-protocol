@@ -71,3 +71,41 @@
              (with-open-file (i path :element-type '(unsigned-byte 8))
                (ok (= 4096 (length (compression-protocol/testing:read-available-octets i))))))
         (delete-file path)))))
+
+;;; Bounded DECOMPRESS of an octet vector reads the compressed input in bulk
+;;; (#45). That stream is buffer-protocol's octet input stream, whose class is
+;;; not exported (buffer-protocol#15): count STREAM-READ-BYTE dispatches on
+;;; binary Gray streams instead of timing.
+
+(defvar *stream-read-byte-calls* nil
+  "When bound to a cons, count STREAM-READ-BYTE calls on binary Gray streams.")
+
+(defmethod trivial-gray-streams:stream-read-byte :around
+  ((stream trivial-gray-streams:fundamental-binary-input-stream))
+  (when *stream-read-byte-calls*
+    (incf (car *stream-read-byte-calls*)))
+  (call-next-method))
+
+(defun %pseudo-random-octets (n)
+  "N octets from a fixed LCG; gzip cannot shrink this input."
+  (let ((v (make-array n :element-type '(unsigned-byte 8)))
+        (state 12345))
+    (dotimes (i n v)
+      (setf state (mod (+ (* state 1103515245) 12345) 2147483648))
+      (setf (aref v i) (ldb (byte 8 16) state)))))
+
+(deftest bounded-decompress-reads-vector-input-in-bulk
+  (let* ((raw (%pseudo-random-octets 200000))
+         (gzipped (compress raw :algorithm :gzip))
+         (calls (list 0)))
+    (ok (> (length gzipped) 190000)
+        "the input is incompressible enough for the count to mean something")
+    (testing "unbounded decompress"
+      (ok (equalp raw (decompress gzipped :algorithm :gzip))))
+    (testing "bounded decompress"
+      (let ((*stream-read-byte-calls* calls))
+        (ok (equalp raw (decompress gzipped :algorithm :gzip
+                                            :max-output (length raw)))))
+      (ok (< (car calls) 1000)
+          (format nil "~D STREAM-READ-BYTE dispatches for ~D compressed octets"
+                  (car calls) (length gzipped))))))
