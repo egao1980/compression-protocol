@@ -22,14 +22,6 @@ Anything else signals COMPRESSION-ERROR. Backends coerce their input with it."
     (t (error 'compression-error
               :message (format nil "not octets, string, or stream: ~s" (type-of data))))))
 
-;;; Compatibility: published backends (cl-stack-brotli 1.2.1.5,
-;;; cl-stack-snappy 1.3.1.4, cl-stack-zstd 1.5.7.5) call the old internal name.
-;;; Drop once all three are published calling ENSURE-OCTETS
-;;; (compression-protocol#35).
-(defun %ensure-octets (data)
-  "Deprecated alias of ENSURE-OCTETS, kept for backends published before 0.11.0."
-  (ensure-octets data))
-
 (defgeneric compress-using-algorithm (algorithm data &key level)
   (:documentation "Backend GF. Specialize ALGORITHM with EQL. Do not specialize COMPRESS."))
 
@@ -114,7 +106,7 @@ TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
   (check-type max-output (integer 0))
   (let* ((input (if (streamp data)
                     data
-                    (%octet-input (ensure-octets data))))
+                    (buffer-protocol:make-octet-input-stream (ensure-octets data))))
          (stream (make-decompressing-stream-using-algorithm algorithm input
                                                             :max-output max-output))
          (out (make-array (min max-output 65536) :element-type '(unsigned-byte 8)

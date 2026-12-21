@@ -57,12 +57,6 @@
                               (incf n)))
                    n)))))))
 
-(defmethod stream-read-available ((source octet-vector-input-stream) buffer)
-  (read-sequence buffer source))
-
-(defmethod trivial-gray-streams:stream-listen ((s octet-vector-input-stream))
-  (< (%position s) (length (%octets s))))
-
 (defun octets-ready-p (stream)
   "True when an octet of STREAM can be read without waiting: CL:LISTEN, and
    false for a Gray stream that has no LISTEN method. A decoder asks this

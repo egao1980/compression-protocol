@@ -1,15 +1,14 @@
 (defsystem "compression-protocol"
-  :version "0.12.0"
+  :version "0.13.0"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("encoding-protocol" "trivial-gray-streams")
+  :depends-on ("encoding-protocol" (:version "buffer-protocol" "0.4.0") "trivial-gray-streams")
   :properties (:cl-repo (:ci (:with ("compression-backend-chipz"))))
   :serial t
   :pathname "src"
   :components ((:file "package")
                (:file "conditions")
-               (:file "octet-stream")
                (:file "read-available")
                (:file "protocol")
                (:file "crc32")
@@ -24,7 +23,7 @@
   :components ((:file "paced-source")))
 
 (defsystem "compression-protocol/tests"
-  :depends-on ("compression-protocol" "compression-protocol/testing" "compression-backend-chipz" "rove")
+  :depends-on ("compression-protocol" "compression-protocol/testing" "compression-backend-chipz" "buffer-protocol" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")
@@ -35,8 +34,7 @@
                (:file "zip64-test")
                (:file "zip-deflate-test")
                (:file "damaged-stream-test")
-               (:file "hardening-test")
-               (:file "compat-test"))
+               (:file "hardening-test"))
   :perform (test-op (o c)
-             (unless (symbol-call :rove :run c)
-               (error "tests failed for ~A" (component-name c)))))
+                    (unless (symbol-call :rove :run c)
+                      (error "tests failed for ~A" (component-name c)))))
