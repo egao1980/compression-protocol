@@ -50,12 +50,15 @@
       (compression-protocol/testing:release-chunk source)
       (ok (equalp (compression-protocol/testing:read-available-octets source) #(4 5)))
       (ok (zerop (length (compression-protocol/testing:read-available-octets source))))))
-  (testing "an octet vector stream returns all of it"
-    (let ((s (compression-protocol::%octet-input
+  (testing "an octet vector stream fills a short buffer and reports LISTEN"
+    (let ((s (buffer-protocol:make-octet-input-stream
               (coerce #(9 8 7) '(simple-array (unsigned-byte 8) (*))))))
       (ok (listen s))
-      (ok (equalp (compression-protocol/testing:read-available-octets s) #(9 8 7)))
-      (ok (not (listen s)))))
+      (ok (equalp (compression-protocol/testing:read-available-octets s :size 2) #(9 8)))
+      (ok (listen s))
+      (ok (equalp (compression-protocol/testing:read-available-octets s) #(7)))
+      (ok (not (listen s)))
+      (ok (zerop (length (compression-protocol/testing:read-available-octets s))))))
   (testing "a regular file is read with READ-SEQUENCE"
     (let ((path (merge-pathnames (format nil "cp-ra-~D.bin" (random 1000000))
                                  (uiop:temporary-directory))))

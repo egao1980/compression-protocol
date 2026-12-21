@@ -102,14 +102,14 @@
                  'compression-limit-exceeded))
     (ok (eql 1024 *seen-max-output*)))
   (let ((*seen-max-output* :unset))
-    (make-decompressing-stream (compression-protocol::%octet-input #())
+    (make-decompressing-stream (buffer-protocol:make-octet-input-stream (make-array 0 :element-type '(unsigned-byte 8)))
                                :algorithm :test-declared-length)
     (ok (null *seen-max-output*)))
   ;; Backends whose methods take no keys still accept :max-output.
   (let ((bomb (compress (make-array 100 :element-type '(unsigned-byte 8) :initial-element 0)
                         :algorithm :gzip)))
     (ok (= 100 (length (decompress bomb :algorithm :gzip :max-output 100))))
-    (ok (streamp (make-decompressing-stream (compression-protocol::%octet-input bomb)
+    (ok (streamp (make-decompressing-stream (buffer-protocol:make-octet-input-stream bomb)
                                             :algorithm :gzip :max-output 100)))))
 
 (deftest corrupt-data-signals-compression-error
@@ -137,7 +137,7 @@
                              (list "stream"
                                    (lambda ()
                                      (let ((s (make-decompressing-stream
-                                               (compression-protocol::%octet-input bad)
+                                               (buffer-protocol:make-octet-input-stream bad)
                                                :algorithm algorithm))
                                            (buf (make-array 4096 :element-type '(unsigned-byte 8))))
                                        (loop while (plusp (read-sequence buf s))))))))

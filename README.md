@@ -31,7 +31,7 @@ Limits (0.11.0):
 
 - `make-decompressing-stream … :max-output N` counts the octets read in the protocol, so every backend honours it: reading octet N + 1 signals `compression-limit-exceeded`.
 - `open-archive … :format :tar.gz :max-size N` (also `:tar.bz2`) inflates at most N + 1 bytes before the first header is read, then signals `compression-limit-exceeded`. `:zip` and `:tar` ignore the key; bound their entries with `read-entry … :max-size`.
-- `ensure-octets` coerces octets, a string (UTF-8) or a stream to a simple octet vector; backends use it. The old internal `%ensure-octets` stays as an alias until the published backends call `ensure-octets` (0.11.1, #35).
+- `ensure-octets` coerces octets, a string (UTF-8) or a stream to a simple octet vector; backends use it.
 
 gzip members (backend 0.5.0): `decompress` and the decompressing stream return every member of a gzip file (`cat a.gz b.gz`, bgzip), as Python's `gzip` does. Zero padding between members is skipped. Octets after the last member: see trailing data below.
 
