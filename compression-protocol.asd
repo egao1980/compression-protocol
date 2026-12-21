@@ -1,5 +1,5 @@
 (defsystem "compression-protocol"
-  :version "0.13.0"
+  :version "0.13.1"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -23,7 +23,7 @@
   :components ((:file "paced-source")))
 
 (defsystem "compression-protocol/tests"
-  :depends-on ("compression-protocol" "compression-protocol/testing" "compression-backend-chipz" "buffer-protocol" "rove")
+  :depends-on ("compression-protocol" "compression-protocol/testing" "compression-backend-chipz" "buffer-protocol" "trivial-gray-streams" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")

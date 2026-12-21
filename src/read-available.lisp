@@ -57,6 +57,38 @@
                               (incf n)))
                    n)))))))
 
+;;; A BUFFER-PROTOCOL octet input stream reads an octet vector already in
+;;; memory: READ-SEQUENCE never waits. Its class is not exported yet
+;;; (buffer-protocol#15), so STREAM-READ-AVAILABLE cannot specialize on it;
+;;; bounded DECOMPRESS wraps it in this adapter, whose bulk read is one
+;;; READ-SEQUENCE instead of a READ-BYTE and a LISTEN per octet. A caller's
+;;; stream is not wrapped: its READ-SEQUENCE may wait.
+
+(defclass in-memory-octet-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
+  ((inner :initarg :inner :reader %in-memory-input))
+  (:documentation "A bulk-readable view of a non-blocking INNER octet stream,
+for the octets BOUNDED DECOMPRESS reads from a vector."))
+
+(defmethod stream-element-type ((s in-memory-octet-input-stream)) '(unsigned-byte 8))
+
+(defmethod trivial-gray-streams:stream-read-byte ((s in-memory-octet-input-stream))
+  (read-byte (%in-memory-input s) nil :eof))
+
+(defmethod trivial-gray-streams:stream-read-sequence
+    ((s in-memory-octet-input-stream) sequence start end &key)
+  (read-sequence sequence (%in-memory-input s)
+                 :start start :end (or end (length sequence))))
+
+(defmethod trivial-gray-streams:stream-listen ((s in-memory-octet-input-stream))
+  (listen (%in-memory-input s)))
+
+(defmethod stream-read-available ((s in-memory-octet-input-stream) buffer)
+  (read-sequence buffer (%in-memory-input s)))
+
+(defmethod close ((s in-memory-octet-input-stream) &key abort)
+  (close (%in-memory-input s) :abort abort)
+  (call-next-method))
+
 (defun octets-ready-p (stream)
   "True when an octet of STREAM can be read without waiting: CL:LISTEN, and
    false for a Gray stream that has no LISTEN method. A decoder asks this
