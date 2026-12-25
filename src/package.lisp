@@ -55,6 +55,7 @@
            #:trailing-data-offset
            #:trailing-data-count
            #:+trailing-data-count-limit+
-           #:signal-trailing-data))
+           #:signal-trailing-data
+           #:archive-entry-mode))
 
 (in-package #:compression-protocol)

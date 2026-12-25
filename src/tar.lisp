@@ -173,6 +173,7 @@ complement). Anything else signals ARCHIVE-ERROR."
                                     :uncompressed-size size
                                     :compressed-size size
                                     :header-offset data-off
+                                    :mode (%octal-field header 100 8)
                                     :dos-date mtime)
                      entries)
                (setf pax '()
@@ -303,11 +304,12 @@ a UTF-8 character boundary. Readers without pax support see this."
 (defun %push-padding (size out)
   (dotimes (_ (mod (- 512 (mod size 512)) 512)) (vector-push-extend 0 out)))
 
-(defun %write-tar-header (out name prefix size typeflag)
-  "Append a ustar header. NAME and PREFIX are octets that fit their fields."
+(defun %write-tar-header (out name prefix size typeflag &optional mode)
+  "Append a ustar header. NAME and PREFIX are octets that fit their fields.
+MODE defaults to #o755 for a directory, #o644 otherwise."
   (let ((header (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
     (%put-octets header 0 name)
-    (%put-octal header 100 8 (if (char= typeflag #\5) #o755 #o644))
+    (%put-octal header 100 8 (or mode (if (char= typeflag #\5) #o755 #o644)))
     (%put-octal header 108 8 0)
     (%put-octal header 116 8 0)
     (%put-octal header 124 12 size)
@@ -331,7 +333,11 @@ a UTF-8 character boundary. Readers without pax support see this."
 fit ustar signals TAR-NAME-ERROR."
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (dolist (pair entries)
-      (destructuring-bind (name data) pair
+      (destructuring-bind (name data &key mode) pair
+        (unless (typep mode '(or null (integer 0 #o7777777)))
+          (error 'archive-error
+                 :message (format nil "tar entry ~a: mode ~s is not an integer in [0, #o7777777]"
+                                  name mode)))
         (let* ((dir-p (or (eq data :directory)
                           (let ((s (string name)))
                             (and (plusp (length s))
@@ -352,7 +358,7 @@ fit ustar signals TAR-NAME-ERROR."
                                    (length records) #\x)
                 (%push-octets records out)
                 (%push-padding (length records) out)))
-            (%write-tar-header out base prefix (length payload) (if dir-p #\5 #\0))
+            (%write-tar-header out base prefix (length payload) (if dir-p #\5 #\0) mode)
             (%push-octets payload out)
             (%push-padding (length payload) out)))))
     (dotimes (_ 1024) (vector-push-extend 0 out))
@@ -377,10 +383,12 @@ fit ustar signals TAR-NAME-ERROR."
         (:tar.bz2 (%open-tar-archive (inflated :bzip2)))))))
 
 (defun write-archive-bytes (entries &key (format :zip) (zip64 :auto)
-                                         (method :stored) (date +dos-epoch+))
+                                      (method :stored) (date +dos-epoch+))
   "Build an archive as a byte vector. FORMAT :zip, :tar, :ustar or :tar.gz.
    ENTRIES is a list of (name string-or-octets); a zip entry may add
-   :method and :date keys. :tar.bz2 write is unsupported. Tar names are
+   :method and :date keys, a tar entry :mode (permission bits, default
+   #o644, #o755 for a directory; read back with ARCHIVE-ENTRY-MODE).
+   :tar.bz2 write is unsupported. Tar names are
    UTF-8: :tar adds a pax header for a name that ustar cannot hold, :ustar
    signals TAR-NAME-ERROR for it instead.
    Zip only: METHOD :stored (default) or :deflate (zipfile.ZIP_DEFLATED),

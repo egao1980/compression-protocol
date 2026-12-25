@@ -83,6 +83,11 @@ Zip write: deflate and dates (0.10.0):
 - `archive-entry-date` reads an entry's DOS date/time back as a universal time (UTC), or NIL when it is not a valid date.
 - Tests: CPython `zipfile` fixture (`tests/fixtures/python_deflate.py`). 5 of 5 entries agree both ways; with `uv` on PATH the tests also run `zipfile` on our output.
 
+Tar modes (0.14.0, #47):
+
+- A tar entry may add `:mode`: `("bin/run" data :mode #o755)`. Default `#o644`, `#o755` for a directory, as before. Outside 0 to `#o7777777` signals `archive-error`.
+- `archive-entry-mode` reads the header's mode back (NIL for zip entries).
+
 CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.
 
 ## Damaged data

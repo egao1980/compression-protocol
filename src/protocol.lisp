@@ -253,6 +253,8 @@ read that reaches the trailing data."
    (uncompressed-size :initarg :uncompressed-size :reader archive-entry-uncompressed-size :initform 0)
    (dos-date :initarg :dos-date :reader archive-entry-dos-date :initform 0)
    (dos-time :initarg :dos-time :reader archive-entry-dos-time :initform 0)
+   (mode :initarg :mode :reader archive-entry-mode :initform nil
+         :documentation "Permission bits (e.g. #o755) from a tar header, or NIL.")
    (header-offset :initarg :header-offset :reader archive-entry-header-offset :initform 0)))
 
 (defun archive-entry-p (x) (typep x 'archive-entry))
