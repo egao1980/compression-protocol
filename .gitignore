@@ -5,3 +5,6 @@
 .DS_Store
 .cl-repository/
 cl-repo.lock
+
+.team-solve/*
+!.team-solve/task.md

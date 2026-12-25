@@ -31,6 +31,7 @@
                (:file "streaming-test")
                (:file "zip-test")
                (:file "tar-test")
+               (:file "tar-stream-test")
                (:file "zip64-test")
                (:file "zip-deflate-test")
                (:file "damaged-stream-test")
