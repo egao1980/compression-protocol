@@ -299,18 +299,7 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
   (call-next-method))
 
 (defun %members-decompress (algorithm octets)
-  (let ((s (%members-stream algorithm :octets octets))
-        (result (%octet-buffer (max 8192 (* 2 (length octets)))))
-        (fill 0))
-    (loop while (%decode s t)
-          do (let ((n (%out-end s)))
-               (when (> (+ fill n) (length result))
-                 (setf result (replace (%octet-buffer (max (+ fill n) (* 2 (length result))))
-                                       result :end2 fill)))
-               (replace result (%out s) :start1 fill :end2 n)
-               (incf fill n)
-               (setf (%out-start s) n)))
-    (subseq result 0 fill)))
+  (ensure-octets (%members-stream algorithm :octets octets)))
 
 ;;; Streaming: LISTEN and STREAM-READ-AVAILABLE return what the input that is
 ;;; already there decodes to, so a flushed block reaches the reader before

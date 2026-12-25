@@ -37,14 +37,16 @@ zipfile.ZIP64_LIMIT.")
           (ash (%u32 bytes (+ offset 4)) 32)))
 
 (defun %put-le (out value width)
-  "Append VALUE as WIDTH little-endian bytes. A value that does not fit is a
-writer bug, never silently masked (#20)."
+  "Append VALUE as WIDTH little-endian bytes to OUT, an octet builder. A
+value that does not fit is a writer bug, never silently masked (#20)."
   (unless (and (integerp value) (<= 0 value) (< value (ash 1 (* 8 width))))
     (error 'archive-error
            :message (format nil "zip field overflow: ~a does not fit in ~d bytes"
                             value width)))
-  (dotimes (i width)
-    (vector-push-extend (ldb (byte 8 (* 8 i)) value) out)))
+  (let ((bytes (make-array width :element-type '(unsigned-byte 8))))
+    (dotimes (i width)
+      (setf (aref bytes i) (ldb (byte 8 (* 8 i)) value)))
+    (buffer-protocol:builder-append out bytes)))
 
 (defun %put-u16 (out value) (%put-le out value 2))
 (defun %put-u32 (out value) (%put-le out value 4))
@@ -285,10 +287,11 @@ BadZipFile (\"Bad CRC-32\"); its CONTINUE restart returns DATA anyway."
 
 (defun %zip64-extra (values)
   "ZIP64 extended information extra field (id 1) holding VALUES, 8 bytes each."
-  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+  (let ((out (buffer-protocol:make-octet-builder 64)))
     (%put-u16 out +zip64-extra-id+)
     (%put-u16 out (* 8 (length values)))
-    (dolist (v values out) (%put-u64 out v))))
+    (dolist (v values) (%put-u64 out v))
+    (buffer-protocol:builder-octets out)))
 
 (defun %zip64-needed (zip64 what value limit)
   "T when VALUE needs a ZIP64 field: always for ZIP64 T, at LIMIT or past it
@@ -353,7 +356,7 @@ a zip entry's DOS date and time, or NIL when those are not a valid date
    zipfile). T writes them for every entry. NIL signals ARCHIVE-ERROR where
    ZIP64 would be needed."
   (check-type zip64 (member :auto t nil))
-  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+  (let ((out (buffer-protocol:make-octet-builder))
         (limit *%zip64-limit*)
         (centrals '()))
     (dolist (entry entries)
@@ -372,7 +375,7 @@ a zip entry's DOS date and time, or NIL when those are not a valid date
                (crc (crc32 payload))
                (body (if (= code 8) (compress payload :algorithm :deflate) payload))
                (csize (length body))
-               (local-off (length out)))
+               (local-off (buffer-protocol:builder-length out)))
           (when (> (length name-octets) #xFFFF)
             (error 'archive-error
                    :message (format nil "zip entry name is ~:d bytes; the limit is 65,535"
@@ -392,13 +395,13 @@ a zip entry's DOS date and time, or NIL when those are not a valid date
               (%put-u32 out (if big #xffffffff size))
               (%put-u16 out (length name-octets))
               (%put-u16 out (length extra))
-              (loop for b across name-octets do (vector-push-extend b out))
-              (loop for b across extra do (vector-push-extend b out)))
-            (loop for b across body do (vector-push-extend b out))
+              (buffer-protocol:builder-append out name-octets)
+              (buffer-protocol:builder-append out extra))
+            (buffer-protocol:builder-append out body)
             (push (list name-octets flags code dos-time dos-date crc size csize local-off)
                   centrals)))))
     (setf centrals (nreverse centrals))
-    (let ((cd-off (length out))
+    (let ((cd-off (buffer-protocol:builder-length out))
           (count (length centrals)))
       (dolist (c centrals)
         (destructuring-bind (name-octets flags code dos-time dos-date crc size csize local-off) c
@@ -425,14 +428,14 @@ a zip entry's DOS date and time, or NIL when those are not a valid date
             (%put-u16 out 0) (%put-u16 out 0)
             (%put-u32 out 0)
             (%put-u32 out (if big-off #xffffffff local-off))
-            (loop for b across name-octets do (vector-push-extend b out))
-            (loop for b across extra do (vector-push-extend b out)))))
-      (let* ((cd-size (- (length out) cd-off))
+            (buffer-protocol:builder-append out name-octets)
+            (buffer-protocol:builder-append out extra))))
+      (let* ((cd-size (- (buffer-protocol:builder-length out) cd-off))
              (big-count (%zip64-needed zip64 "entry count" count +zip64-count-limit+))
              (big-size (%zip64-needed zip64 "central directory size" cd-size limit))
              (big-off (%zip64-needed zip64 "central directory offset" cd-off limit)))
         (when (or big-count big-size big-off)
-          (let ((rec (length out)))
+          (let ((rec (buffer-protocol:builder-length out)))
             ;; ZIP64 end of central directory record (4.3.14) + locator (4.3.15).
             (%put-u32 out +zip64-eocd-sig+)
             (%put-u64 out 44)
@@ -452,4 +455,4 @@ a zip entry's DOS date and time, or NIL when those are not a valid date
         (%put-u32 out (if big-size #xffffffff cd-size))
         (%put-u32 out (if big-off #xffffffff cd-off))
         (%put-u16 out 0)))
-    out))
+    (buffer-protocol:builder-octets out)))

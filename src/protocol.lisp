@@ -11,14 +11,7 @@ Anything else signals COMPRESSION-ERROR. Backends coerce their input with it."
     ((and (vectorp data) (not (stringp data)))
      (coerce data '(simple-array (unsigned-byte 8) (*))))
     ((stringp data) (encoding-protocol:encode data))
-    ((streamp data)
-     (let ((out (make-array 0 :element-type '(unsigned-byte 8)
-                            :adjustable t :fill-pointer 0))
-           (buf (make-array 4096 :element-type '(unsigned-byte 8))))
-       (loop for n = (read-sequence buf data)
-             while (plusp n)
-             do (loop for i below n do (vector-push-extend (aref buf i) out)))
-       (coerce out '(simple-array (unsigned-byte 8) (*)))))
+    ((streamp data) (buffer-protocol:read-stream-octets data))
     (t (error 'compression-error
               :message (format nil "not octets, string, or stream: ~s" (type-of data))))))
 
@@ -109,20 +102,12 @@ TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
                     (make-instance 'in-memory-octet-input-stream
                                    :inner (buffer-protocol:make-octet-input-stream (ensure-octets data)))))
          (stream (make-decompressing-stream-using-algorithm algorithm input
-                                                            :max-output max-output))
-         (out (make-array (min max-output 65536) :element-type '(unsigned-byte 8)
-                                                 :adjustable t :fill-pointer 0))
-         (buf (make-array 8192 :element-type '(unsigned-byte 8))))
-    (loop for n = (read-sequence buf stream)
-          while (plusp n)
-          do (let ((length (length out)))
-               (when (> (+ length n) max-output)
-                 (error 'compression-limit-exceeded :algorithm algorithm :limit max-output))
-               (when (> (+ length n) (array-dimension out 0))
-                 (setf out (adjust-array out (max (+ length n) (* 2 (array-dimension out 0))))))
-               (setf (fill-pointer out) (+ length n))
-               (replace out buf :start1 length :end2 n)))
-    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+                                                            :max-output max-output)))
+    (handler-case (buffer-protocol:read-stream-octets stream :max max-output
+                                                             :initial-size (min (1+ max-output) 65536))
+      (buffer-protocol:buffer-limit-exceeded (c)
+        (error 'compression-limit-exceeded :algorithm algorithm :limit max-output
+                                           :cause c)))))
 
 (defun make-compressing-stream (output &key (algorithm :gzip) level)
   "Return a binary output stream: writes are compressed into OUTPUT."

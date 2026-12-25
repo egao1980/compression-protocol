@@ -308,10 +308,12 @@ a UTF-8 character boundary. Readers without pax support see this."
                  #(10))))
 
 (defun %push-octets (octets out)
-  (loop for b across octets do (vector-push-extend b out)))
+  (buffer-protocol:builder-append out octets))
 
 (defun %push-padding (size out)
-  (dotimes (_ (mod (- 512 (mod size 512)) 512)) (vector-push-extend 0 out)))
+  (buffer-protocol:builder-append
+   out (make-array (mod (- 512 (mod size 512)) 512)
+                   :element-type '(unsigned-byte 8) :initial-element 0)))
 
 (defun %write-tar-header (out name prefix size typeflag mtime &optional mode)
   "Append a ustar header. NAME and PREFIX are octets that fit their fields.
@@ -342,7 +344,7 @@ MTIME is Unix seconds. MODE defaults to #o755 for a directory, #o644 otherwise."
 time, default 1980-01-01 00:00 as zip) is the archive-wide default that an
 entry's :date overrides. USTAR-ONLY: no pax headers; a name that does not
 fit ustar signals TAR-NAME-ERROR."
-  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+  (let ((out (buffer-protocol:make-octet-builder)))
     (dolist (pair entries)
       (destructuring-bind (name data &key mode ((:date entry-date) date)) pair
         (unless (typep mode '(or null (integer 0 #o7777777)))
@@ -378,8 +380,9 @@ fit ustar signals TAR-NAME-ERROR."
                                mtime mode)
             (%push-octets payload out)
             (%push-padding (length payload) out)))))
-    (dotimes (_ 1024) (vector-push-extend 0 out))
-    out))
+    (buffer-protocol:builder-append        ; end of archive: two zero blocks
+     out (make-array 1024 :element-type '(unsigned-byte 8) :initial-element 0))
+    (buffer-protocol:builder-octets out)))
 
 (defun %canonical-archive-format (format)
   (ecase format
