@@ -1,5 +1,5 @@
 (defsystem "compression-protocol"
-  :version "0.13.1"
+  :version "0.14.0"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"

@@ -1,43 +1,45 @@
 (in-package #:compression-backend-chipz)
 
-;;; salza2 mis-encodes zero-length input; use canonical empties.
-(defparameter *empty-gzip*
-  (coerce #(#x1f #x8b #x08 #x00 #x00 #x00 #x00 #x00 #x00 #xff
-            #x03 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00)
-          '(simple-array (unsigned-byte 8) (*))))
+;;; What the backend knows about one algorithm: a CHIPZ-CODEC, declared by
+;;; DEFINE-CHIPZ-CODEC at the end of this file.
 
-(defparameter *empty-zlib*
-  (coerce #(#x78 #x9c #x03 #x00 #x00 #x00 #x00 #x01)
-          '(simple-array (unsigned-byte 8) (*))))
+(defclass chipz-codec ()
+  ((name :initarg :name :reader %codec-name)
+   (inflate :initarg :inflate :reader %codec-inflate
+            :documentation "chipz decompression format.")
+   (deflate :initarg :deflate :initform nil :reader %codec-deflate
+     :documentation "salza2 compressor class, NIL for inflate only.")
+   (empty :initarg :empty :initform nil :reader %codec-empty
+          :documentation "Encoding of no data (salza2 mis-encodes zero-length input).")
+   (members :initarg :members :initform nil :reader %codec-members-p
+            :documentation "True: a file holds several members or streams end to end.")
+   (magic :initarg :magic :initform '() :reader %codec-magic
+          :documentation "The first octets of a member, each an octet or (LOW . HIGH).")
+   (skip-zero-padding :initarg :skip-zero-padding :initform nil
+                      :reader %codec-skip-zero-padding-p
+                      :documentation "True: zero octets between members are skipped.")))
 
-(defparameter *empty-deflate*
-  (coerce #(#x03 #x00)
-          '(simple-array (unsigned-byte 8) (*))))
+(defvar *codecs* (make-hash-table)
+  "Algorithm keyword (aliases too) → its CHIPZ-CODEC.")
 
-(defun %chipz-format (algorithm)
-  (ecase algorithm
-    ((:gzip :x-gzip) 'chipz:gzip)
-    ((:bzip2 :bz2) 'chipz:bzip2)
-    ((:zlib) 'chipz:zlib)
-    ((:deflate) 'chipz:deflate)))
+(defun %codec (algorithm)
+  (or (gethash algorithm *codecs*)
+      (error "compression-backend-chipz: no codec ~s" algorithm)))
 
-(defun %salza-compressor (algorithm)
-  (ecase algorithm
-    ((:gzip :x-gzip) 'salza2:gzip-compressor)
-    ((:zlib) 'salza2:zlib-compressor)
-    ((:deflate) 'salza2:deflate-compressor)))
+(defun %magic-octets (magic)
+  "MAGIC as written in DEFINE-CHIPZ-CODEC (octets, strings, characters and
+(LOW . HIGH) ranges of either) as a list of octets and octet ranges."
+  (flet ((octet (x) (if (characterp x) (char-code x) x)))
+    (loop for m in magic
+          append (cond ((stringp m) (map 'list #'char-code m))
+                       ((consp m) (list (cons (octet (car m)) (octet (cdr m)))))
+                       (t (list (octet m)))))))
 
-(defun %empty (algorithm)
-  (ecase algorithm
-    ((:gzip :x-gzip) *empty-gzip*)
-    ((:zlib) *empty-zlib*)
-    ((:deflate) *empty-deflate*)))
-
-(defun %compress (algorithm data)
+(defun %compress (codec data)
   (let ((octets (ensure-octets data)))
     (if (zerop (length octets))
-        (%empty algorithm)
-        (salza2:compress-data octets (%salza-compressor algorithm)))))
+        (%codec-empty codec)
+        (salza2:compress-data octets (%codec-deflate codec)))))
 
 ;;; Data chipz cannot decode signals COMPRESSION-ERROR with chipz's own
 ;;; condition as its CAUSE, so callers handle one protocol type (Python:
@@ -71,8 +73,7 @@
   ((source :initarg :source :reader %source
            :documentation "The input stream, NIL when all input is in IN.")
    (algorithm :initarg :algorithm :reader %algorithm)
-   (format :initarg :format :reader %format
-           :documentation "chipz:gzip or chipz:bzip2.")
+   (codec :initarg :codec :reader %stream-codec)
    (state :initarg :state :accessor %state)
    (in :initarg :in :reader %in)
    (in-start :initform 0 :accessor %in-start)
@@ -89,11 +90,11 @@ while they are being looked at.")
   (:documentation "Decoded octets of every gzip member or bzip2 stream in SOURCE (or IN)."))
 
 (defun %members-stream (algorithm &key source octets)
-  (let ((format (%chipz-format algorithm)))
+  (let ((codec (%codec algorithm)))
     (make-instance 'members-stream
                    :algorithm algorithm
-                   :format format
-                   :state (chipz:make-dstate format)
+                   :codec codec
+                   :state (chipz:make-dstate (%codec-inflate codec))
                    :source source
                    :in (or octets (%octet-buffer 8192))
                    :in-end (if octets (length octets) 0))))
@@ -142,23 +143,21 @@ ends first; what there is stays)."
           finally (return :ready))))
 
 (defun %magic-status (s)
-  "How the octets of S from IN-START compare with the start of a member:
-:MATCH, :PREFIX (fewer octets than the magic, all agreeing) or :MISMATCH.
-gzip: 1F 8B. bzip2: \"BZh\" and a block size digit 1-9."
+  "How the octets of S from IN-START compare with the start of a member (the
+codec's magic): :MATCH, :PREFIX (fewer octets than the magic, all agreeing)
+or :MISMATCH."
   (let* ((in (%in s))
          (start (%in-start s))
          (have (- (%in-end s) start))
-         (gzip (eq (%format s) 'chipz:gzip))
-         (size (if gzip 2 4)))
-    (flet ((agrees (i)
-             (let ((octet (aref in (+ start i))))
-               (cond (gzip (= octet (if (zerop i) #x1f #x8b)))
-                     ((< i 3) (= octet (char-code (char "BZh" i))))
-                     (t (<= (char-code #\1) octet (char-code #\9)))))))
-      (loop for i below (min have size)
-            unless (agrees i)
-              do (return :mismatch)
-            finally (return (if (>= have size) :match :prefix))))))
+         (magic (%codec-magic (%stream-codec s))))
+    (loop for expected in magic
+          for i from 0 below have
+          for octet = (aref in (+ start i))
+          unless (if (consp expected)
+                     (<= (car expected) octet (cdr expected))
+                     (= expected octet))
+            do (return :mismatch)
+          finally (return (if (>= have (length magic)) :match :prefix)))))
 
 (defun %trailing-end (s)
   "End S after its last member: signal the octets from TAIL-START to here, if
@@ -186,15 +185,15 @@ false and they come from a source: only a blocking read counts them."
   "After a member of S ends: :MEMBER when another starts (S has a fresh
 state), :END when the input ends (trailing data signalled), :PENDING (WAIT
 false) when that needs input not ready yet."
-  (let ((gzip (eq (%format s) 'chipz:gzip)))
+  (let ((codec (%stream-codec s)))
     (unless (%tail-start s)
       (setf (%tail-start s) (%position s)))
     ;; zlib and raw deflate each carry one stream, even if another
     ;; compressed stream follows. Count all remaining octets as a suffix.
-    (unless (or gzip (eq (%format s) 'chipz:bzip2))
+    (unless (%codec-members-p codec)
       (return-from %next-member (%trailing-junk s wait)))
     (loop
-      (when gzip
+      (when (%codec-skip-zero-padding-p codec)
         (setf (%in-start s) (or (position 0 (%in s) :start (%in-start s) :end (%in-end s)
                                                     :test #'/=)
                                 (%in-end s))))
@@ -203,13 +202,13 @@ false) when that needs input not ready yet."
             (:ready)
             (:pending (return :pending))
             (:eof (return (%trailing-end s))))
-          (ecase (%ensure-input s (if gzip 2 4) wait)
+          (ecase (%ensure-input s (length (%codec-magic codec)) wait)
             (:pending (return :pending))
             ((:ready :eof)
              (when (eq (%magic-status s) :mismatch)
                (return (%trailing-junk s wait)))
              (setf (%tail-start s) nil
-                   (%state s) (chipz:make-dstate (%format s)))
+                   (%state s) (chipz:make-dstate (%codec-inflate codec)))
              (return :member)))))))
 
 (defun %decode (s wait)
@@ -299,47 +298,65 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
   (call-next-method))
 
 (defun %members-decompress (algorithm octets)
-  (let ((s (%members-stream algorithm :octets octets))
-        (result (%octet-buffer (max 8192 (* 2 (length octets)))))
-        (fill 0))
-    (loop while (%decode s t)
-          do (let ((n (%out-end s)))
-               (when (> (+ fill n) (length result))
-                 (setf result (replace (%octet-buffer (max (+ fill n) (* 2 (length result))))
-                                       result :end2 fill)))
-               (replace result (%out s) :start1 fill :end2 n)
-               (incf fill n)
-               (setf (%out-start s) n)))
-    (subseq result 0 fill)))
+  (ensure-octets (%members-stream algorithm :octets octets)))
 
 ;;; Streaming: LISTEN and STREAM-READ-AVAILABLE return what the input that is
 ;;; already there decodes to, so a flushed block reaches the reader before
 ;;; the next one arrives.
 
-(macrolet ((define-reader (algorithm)
-             `(progn
-                (defmethod decompress-using-algorithm ((algorithm (eql ,algorithm)) data &key)
-                  (%translating-chipz-errors (algorithm)
-                    (%members-decompress algorithm (ensure-octets data))))
-                (defmethod make-decompressing-stream-using-algorithm
-                    ((algorithm (eql ,algorithm)) input &key)
-                  (%members-stream algorithm :source input))))
-           (define-codec (algorithm)
-             `(progn
-                (define-reader ,algorithm)
-                (defmethod compress-using-algorithm ((algorithm (eql ,algorithm)) data &key level)
-                  (declare (ignore level))
-                  (%compress algorithm data))
-                (defmethod make-compressing-stream-using-algorithm
-                    ((algorithm (eql ,algorithm)) output &key level)
-                  (declare (ignore level))
-                  (salza2:make-compressing-stream (%salza-compressor algorithm) output)))))
-  (define-codec :gzip)
-  (define-codec :x-gzip)
-  (define-codec :zlib)
-  (define-codec :deflate)
-  (define-reader :bzip2)
-  (define-reader :bz2))
+(defmacro define-chipz-codec (name (&key aliases)
+                              &key inflate deflate empty members magic skip-zero-padding)
+  "Declare algorithm NAME (and ALIASES): chipz format INFLATE decodes it;
+DEFLATE, a salza2 compressor class, encodes it (EMPTY: the encoding of no
+data). MEMBERS: a file holds several members end to end, each starting
+with MAGIC (octets, strings, characters, (LOW . HIGH) ranges);
+SKIP-ZERO-PADDING: zero octets between them are skipped. Defines the
+protocol's *-USING-ALGORITHM methods for NAME and each alias."
+  `(progn
+     (let ((codec (make-instance 'chipz-codec
+                                 :name ,name :inflate ',inflate :deflate ',deflate
+                                 :empty ,(and empty
+                                              `(coerce ,empty '(simple-array (unsigned-byte 8) (*))))
+                                 :members ,members :magic (%magic-octets ',magic)
+                                 :skip-zero-padding ,skip-zero-padding)))
+       (dolist (algorithm '(,name ,@aliases))
+         (setf (gethash algorithm *codecs*) codec)))
+     ,@(loop for algorithm in (cons name aliases)
+             append `((defmethod decompress-using-algorithm
+                          ((algorithm (eql ,algorithm)) data &key)
+                        (%translating-chipz-errors (algorithm)
+                          (%members-decompress algorithm (ensure-octets data))))
+                      (defmethod make-decompressing-stream-using-algorithm
+                          ((algorithm (eql ,algorithm)) input &key)
+                        (%members-stream algorithm :source input))
+                      ,@(when deflate
+                          `((defmethod compress-using-algorithm
+                                ((algorithm (eql ,algorithm)) data &key level)
+                              (declare (ignore level))
+                              (%compress (%codec algorithm) data))
+                            (defmethod make-compressing-stream-using-algorithm
+                                ((algorithm (eql ,algorithm)) output &key level)
+                              (declare (ignore level))
+                              (salza2:make-compressing-stream ',deflate output))))))
+     ,name))
+
+(define-chipz-codec :gzip (:aliases (:x-gzip))
+  :inflate chipz:gzip :deflate salza2:gzip-compressor
+  :empty #(#x1f #x8b #x08 #x00 #x00 #x00 #x00 #x00 #x00 #xff
+           #x03 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00)
+  :members t :magic (#x1f #x8b) :skip-zero-padding t)
+
+(define-chipz-codec :zlib ()
+  :inflate chipz:zlib :deflate salza2:zlib-compressor
+  :empty #(#x78 #x9c #x03 #x00 #x00 #x00 #x00 #x01))
+
+(define-chipz-codec :deflate ()
+  :inflate chipz:deflate :deflate salza2:deflate-compressor
+  :empty #(#x03 #x00))
+
+;;; bzip2: "BZh" and a block size digit 1-9.
+(define-chipz-codec :bzip2 (:aliases (:bz2))
+  :inflate chipz:bzip2 :members t :magic ("BZh" (#\1 . #\9)))
 
 (defun use-chipz-backend ()
   (setf *compression-backend* :chipz)

@@ -15,6 +15,9 @@
 (defconstant +tar-octal-size-max+ #o77777777777
   "Largest size the 12-byte octal field holds (11 digits).")
 
+(defconstant +unix-epoch+ (encode-universal-time 0 0 0 1 1 1970 0)
+  "Universal time of the Unix epoch: tar mtime 0.")
+
 ;;; Reading
 
 (defun %field-end (bytes start len)
@@ -162,7 +165,13 @@ complement). Anything else signals ARCHIVE-ERROR."
                             (t (%tar-join-name
                                 (if posix-p (%name-field header 345 155) "")
                                 (%name-field header 0 100)))))
-                    (mtime (%octal-field header 136 12))
+                    (mtime (let ((pax-mtime (%pax-value pax "mtime")))
+                             ;; pax mtime is decimal seconds, maybe with a fraction.
+                             (if pax-mtime
+                                 (let ((s (map 'string #'code-char pax-mtime)))
+                                   (or (%digits-value (subseq s 0 (or (position #\. s) (length s))) 10)
+                                       (%corrupt-tar "bad pax mtime at ~d" off)))
+                                 (%octal-field header 136 12))))
                     (dir-p (or (char= typeflag #\5)
                                (and (plusp (length full))
                                     (char= (char full (1- (length full))) #\/)))))
@@ -173,7 +182,8 @@ complement). Anything else signals ARCHIVE-ERROR."
                                     :uncompressed-size size
                                     :compressed-size size
                                     :header-offset data-off
-                                    :dos-date mtime)
+                                    :mode (%octal-field header 100 8)
+                                    :date (+ +unix-epoch+ mtime))
                      entries)
                (setf pax '()
                      long-name nil))))
@@ -298,20 +308,23 @@ a UTF-8 character boundary. Readers without pax support see this."
                  #(10))))
 
 (defun %push-octets (octets out)
-  (loop for b across octets do (vector-push-extend b out)))
+  (buffer-protocol:builder-append out octets))
 
 (defun %push-padding (size out)
-  (dotimes (_ (mod (- 512 (mod size 512)) 512)) (vector-push-extend 0 out)))
+  (buffer-protocol:builder-append
+   out (make-array (mod (- 512 (mod size 512)) 512)
+                   :element-type '(unsigned-byte 8) :initial-element 0)))
 
-(defun %write-tar-header (out name prefix size typeflag)
-  "Append a ustar header. NAME and PREFIX are octets that fit their fields."
+(defun %write-tar-header (out name prefix size typeflag mtime &optional mode)
+  "Append a ustar header. NAME and PREFIX are octets that fit their fields.
+MTIME is Unix seconds. MODE defaults to #o755 for a directory, #o644 otherwise."
   (let ((header (make-array 512 :element-type '(unsigned-byte 8) :initial-element 0)))
     (%put-octets header 0 name)
-    (%put-octal header 100 8 (if (char= typeflag #\5) #o755 #o644))
+    (%put-octal header 100 8 (or mode (if (char= typeflag #\5) #o755 #o644)))
     (%put-octal header 108 8 0)
     (%put-octal header 116 8 0)
     (%put-octal header 124 12 size)
-    (%put-octal header 136 12 (- (get-universal-time) 2208988800))
+    (%put-octal header 136 12 mtime)
     (loop for i from 148 below 156 do (setf (aref header i) 32))
     (setf (aref header 156) (char-code typeflag))
     (%put-octets header 257 (%utf-8-octets "ustar"))
@@ -326,13 +339,24 @@ a UTF-8 character boundary. Readers without pax support see this."
             (aref header 155) 32))
     (%push-octets header out)))
 
-(defun %write-tar-bytes (entries &key ustar-only)
-  "ENTRIES as tar octets. USTAR-ONLY: no pax headers; a name that does not
+(defun %write-tar-bytes (entries &key ustar-only (date +dos-epoch+))
+  "ENTRIES as tar octets: (name data &key mode date). DATE (a universal
+time, default 1980-01-01 00:00 as zip) is the archive-wide default that an
+entry's :date overrides. USTAR-ONLY: no pax headers; a name that does not
 fit ustar signals TAR-NAME-ERROR."
-  (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+  (let ((out (buffer-protocol:make-octet-builder)))
     (dolist (pair entries)
-      (destructuring-bind (name data) pair
-        (let* ((dir-p (or (eq data :directory)
+      (destructuring-bind (name data &key mode ((:date entry-date) date)) pair
+        (unless (typep mode '(or null (integer 0 #o7777777)))
+          (error 'archive-error
+                 :message (format nil "tar entry ~a: mode ~s is not an integer in [0, #o7777777]"
+                                  name mode)))
+        (unless (typep entry-date `(integer ,+unix-epoch+))
+          (error 'archive-error
+                 :message (format nil "tar entry ~a: date ~s is not a universal time from 1970 on"
+                                  name entry-date)))
+        (let* ((mtime (- entry-date +unix-epoch+))
+               (dir-p (or (eq data :directory)
                           (let ((s (string name)))
                             (and (plusp (length s))
                                  (char= (char s (1- (length s))) #\/)))))
@@ -349,14 +373,16 @@ fit ustar signals TAR-NAME-ERROR."
             (when pax-path
               (let ((records (%pax-record "path" pax-path)))
                 (%write-tar-header out (%utf-8-octets "././@PaxHeader") #()
-                                   (length records) #\x)
+                                   (length records) #\x mtime)
                 (%push-octets records out)
                 (%push-padding (length records) out)))
-            (%write-tar-header out base prefix (length payload) (if dir-p #\5 #\0))
+            (%write-tar-header out base prefix (length payload) (if dir-p #\5 #\0)
+                               mtime mode)
             (%push-octets payload out)
             (%push-padding (length payload) out)))))
-    (dotimes (_ 1024) (vector-push-extend 0 out))
-    out))
+    (buffer-protocol:builder-append        ; end of archive: two zero blocks
+     out (make-array 1024 :element-type '(unsigned-byte 8) :initial-element 0))
+    (buffer-protocol:builder-octets out)))
 
 (defun %canonical-archive-format (format)
   (ecase format
@@ -377,22 +403,26 @@ fit ustar signals TAR-NAME-ERROR."
         (:tar.bz2 (%open-tar-archive (inflated :bzip2)))))))
 
 (defun write-archive-bytes (entries &key (format :zip) (zip64 :auto)
-                                         (method :stored) (date +dos-epoch+))
+                                      (method :stored) (date +dos-epoch+))
   "Build an archive as a byte vector. FORMAT :zip, :tar, :ustar or :tar.gz.
-   ENTRIES is a list of (name string-or-octets); a zip entry may add
-   :method and :date keys. :tar.bz2 write is unsupported. Tar names are
+   ENTRIES is a list of (name string-or-octets &key date); a zip entry may
+   add :method, a tar entry :mode (permission bits, default #o644, #o755
+   for a directory; read back with ARCHIVE-ENTRY-MODE).
+   :tar.bz2 write is unsupported. Tar names are
    UTF-8: :tar adds a pax header for a name that ustar cannot hold, :ustar
    signals TAR-NAME-ERROR for it instead.
+   DATE: a universal time read as UTC (default 1980-01-01 00:00, so output
+   is deterministic), the archive-wide default an entry's :date overrides;
+   ARCHIVE-ENTRY-DATE reads it back. Zip: years 1980-2107, tar: 1970 on.
    Zip only: METHOD :stored (default) or :deflate (zipfile.ZIP_DEFLATED),
-   DATE a universal time read as UTC (default 1980-01-01 00:00), both
-   archive-wide defaults that an entry's own keys override. ZIP64 :auto
+   an archive-wide default too. ZIP64 :auto
    writes ZIP64 records where a size or offset reaches 4 GiB or there are
    65,535+ entries; T always; NIL signals ARCHIVE-ERROR there instead."
   (let ((fmt (%canonical-archive-format format)))
     (ecase fmt
       (:zip (%write-zip-bytes entries :zip64 zip64 :method method :date date))
-      (:tar (%write-tar-bytes entries :ustar-only (eq format :ustar)))
-      (:tar.gz (compress (%write-tar-bytes entries) :algorithm :gzip))
+      (:tar (%write-tar-bytes entries :ustar-only (eq format :ustar) :date date))
+      (:tar.gz (compress (%write-tar-bytes entries :date date) :algorithm :gzip))
       (:tar.bz2
        (error 'unsupported-algorithm
               :algorithm format

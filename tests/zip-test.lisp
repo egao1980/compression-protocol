@@ -1,5 +1,24 @@
 (in-package #:compression-protocol/tests)
 
+;;; compression-protocol#52: large entries round-trip through every writer
+;;; and reader (bulk copies, no per-octet push).
+(deftest-parametrize multi-megabyte-entry-roundtrip
+    ((format) (:zip) (:tar) (:tar.gz))
+  (let* ((size (* 5 1024 1024))
+         (data (let ((v (make-array size :element-type '(unsigned-byte 8))))
+                 (dotimes (i size v) (setf (aref v i) (mod (* i 31) 251)))))
+         (bytes (write-archive-bytes (list (list "big.bin" data)
+                                           (list "after.txt" "tail"))
+                                     :format format))
+         (archive (open-archive bytes :format format)))
+    (ok (equalp data (read-entry archive "big.bin")))
+    (ok (equalp #(116 97 105 108) (read-entry archive "after.txt")))
+    (testing "decompress and ensure-octets on a stream"
+      (let ((gz (compress data :algorithm :gzip)))
+        (ok (equalp data (decompress gz :algorithm :gzip)))
+        (ok (equalp data (decompress gz :algorithm :gzip :max-output size)))
+        (ok (equalp data (ensure-octets (buffer-protocol:make-octet-input-stream data))))))))
+
 (deftest zip-stored-roundtrip
   (let* ((bytes (write-archive-bytes
                  '(("countries/DE.sexp" "(:code \"DE\")")
@@ -28,8 +47,8 @@
    stored, 8 deflate. Sizes and CRC-32 in the headers are the real ones."
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
         (centrals '()))
-    (flet ((u16 (v) (compression-protocol::%put-u16 out v))
-           (u32 (v) (compression-protocol::%put-u32 out v))
+    (flet ((u16 (v) (dotimes (i 2) (vector-push-extend (ldb (byte 8 (* 8 i)) v) out)))
+           (u32 (v) (dotimes (i 4) (vector-push-extend (ldb (byte 8 (* 8 i)) v) out)))
            (octets (v) (loop for b across v do (vector-push-extend b out))))
       (dolist (e entries)
         (destructuring-bind (name data method) e

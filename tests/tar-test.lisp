@@ -174,3 +174,71 @@
     (loop for n in *python-names* for i from 0
           do (ok (string= (format nil "entry ~d~%" i)
                           (encoding-protocol:decode (read-entry archive n)))))))
+
+;;; compression-protocol#47: entry mode bits.
+
+(deftest tar-mode-bits-roundtrip
+  (let* ((bytes (write-archive-bytes
+                 '(("bin/run" "#!/bin/sh" :mode #o755)
+                   ("etc/conf" "x=1" :mode #o644)
+                   ("plain.txt" "hi")
+                   ("dir/" :directory)
+                   ("secret/" :directory :mode #o700))
+                 :format :tar.gz))
+         (archive (open-archive bytes :format :tar.gz)))
+    (flet ((mode (name)
+             (archive-entry-mode
+              (find name (archive-entries archive)
+                    :key #'archive-entry-name :test #'string=))))
+      (ok (= #o755 (mode "bin/run")))
+      (ok (= #o644 (mode "etc/conf")))
+      (testing "defaults stay 0644 for files and 0755 for directories"
+        (ok (= #o644 (mode "plain.txt")))
+        (ok (= #o755 (mode "dir/"))))
+      (ok (= #o700 (mode "secret/"))))))
+
+(deftest tar-mode-of-foreign-entries
+  (dolist (file '("python-pax.tar" "python-gnu.tar"))
+    (ok (every (lambda (e) (eql #o644 (archive-entry-mode e)))
+               (archive-entries (open-archive (%fixture file) :format :tar))))))
+
+(deftest tar-mode-out-of-range-signals
+  (ok (signals (write-archive-bytes '(("a" "x" :mode #o10000000)) :format :tar)
+               'archive-error))
+  (ok (signals (write-archive-bytes '(("a" "x" :mode -1)) :format :tar)
+               'archive-error)))
+
+;;; compression-protocol#50: tar mtime is a Unix time, :date is honoured.
+
+(defconstant +unix-epoch+ (encode-universal-time 0 0 0 1 1 1970 0))
+
+(deftest tar-date-of-foreign-entries
+  ;; CPython tarfile wrote mtime 1700000000 (2023-11-14 22:13:20 UTC).
+  (dolist (file '("python-pax.tar" "python-gnu.tar"))
+    (ok (every (lambda (e) (eql (+ +unix-epoch+ 1700000000) (archive-entry-date e)))
+               (archive-entries (open-archive (%fixture file) :format :tar))))))
+
+(deftest tar-date-roundtrip
+  (let* ((wide (encode-universal-time 20 13 22 14 11 2023 0))
+         (own (encode-universal-time 1 2 3 4 5 2001 0))
+         (long-name (make-string 300 :initial-element #\n)))
+    (dolist (format '(:tar :tar.gz))
+      (let* ((bytes (write-archive-bytes
+                     `(("a.txt" "a") ("b.txt" "b" :date ,own) (,long-name "c"))
+                     :format format :date wide))
+             (dates (mapcar #'archive-entry-date
+                            (archive-entries (open-archive bytes :format format)))))
+        (ok (equal (list wide own wide) dates))))))
+
+(deftest tar-default-date-is-fixed
+  (let ((one (write-archive-bytes '(("a" "x") ("d/" :directory)) :format :tar)))
+    (sleep 1.1)
+    (ok (equalp one (write-archive-bytes '(("a" "x") ("d/" :directory)) :format :tar)))
+    (ok (every (lambda (e)
+                 (eql (encode-universal-time 0 0 0 1 1 1980 0) (archive-entry-date e)))
+               (archive-entries (open-archive one :format :tar))))))
+
+(deftest tar-date-before-1970-signals
+  (ok (signals (write-archive-bytes '(("a" "x")) :format :tar
+                                                 :date (encode-universal-time 0 0 0 1 1 1969 0))
+               'archive-error)))

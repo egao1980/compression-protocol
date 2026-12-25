@@ -11,14 +11,7 @@ Anything else signals COMPRESSION-ERROR. Backends coerce their input with it."
     ((and (vectorp data) (not (stringp data)))
      (coerce data '(simple-array (unsigned-byte 8) (*))))
     ((stringp data) (encoding-protocol:encode data))
-    ((streamp data)
-     (let ((out (make-array 0 :element-type '(unsigned-byte 8)
-                            :adjustable t :fill-pointer 0))
-           (buf (make-array 4096 :element-type '(unsigned-byte 8))))
-       (loop for n = (read-sequence buf data)
-             while (plusp n)
-             do (loop for i below n do (vector-push-extend (aref buf i) out)))
-       (coerce out '(simple-array (unsigned-byte 8) (*)))))
+    ((streamp data) (buffer-protocol:read-stream-octets data))
     (t (error 'compression-error
               :message (format nil "not octets, string, or stream: ~s" (type-of data))))))
 
@@ -109,20 +102,12 @@ TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
                     (make-instance 'in-memory-octet-input-stream
                                    :inner (buffer-protocol:make-octet-input-stream (ensure-octets data)))))
          (stream (make-decompressing-stream-using-algorithm algorithm input
-                                                            :max-output max-output))
-         (out (make-array (min max-output 65536) :element-type '(unsigned-byte 8)
-                                                 :adjustable t :fill-pointer 0))
-         (buf (make-array 8192 :element-type '(unsigned-byte 8))))
-    (loop for n = (read-sequence buf stream)
-          while (plusp n)
-          do (let ((length (length out)))
-               (when (> (+ length n) max-output)
-                 (error 'compression-limit-exceeded :algorithm algorithm :limit max-output))
-               (when (> (+ length n) (array-dimension out 0))
-                 (setf out (adjust-array out (max (+ length n) (* 2 (array-dimension out 0))))))
-               (setf (fill-pointer out) (+ length n))
-               (replace out buf :start1 length :end2 n)))
-    (coerce out '(simple-array (unsigned-byte 8) (*)))))
+                                                            :max-output max-output)))
+    (handler-case (buffer-protocol:read-stream-octets stream :max max-output
+                                                             :initial-size (min (1+ max-output) 65536))
+      (buffer-protocol:buffer-limit-exceeded (c)
+        (error 'compression-limit-exceeded :algorithm algorithm :limit max-output
+                                           :cause c)))))
 
 (defun make-compressing-stream (output &key (algorithm :gzip) level)
   "Return a binary output stream: writes are compressed into OUTPUT."
@@ -130,9 +115,8 @@ TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
 
 ;;; MAX-OUTPUT on a stream: a counting wrapper, so every backend honours it.
 
-(defclass limited-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
-  ((inner :initarg :inner :reader %limited-inner)
-   (algorithm :initarg :algorithm :reader %limited-algorithm)
+(defclass limited-input-stream (wrapping-input-stream)
+  ((algorithm :initarg :algorithm :reader %limited-algorithm)
    (limit :initarg :limit :reader %limited-limit)
    (count :initform 0 :accessor %limited-count))
   (:documentation "The octets of INNER, at most LIMIT of them: reading one
@@ -151,10 +135,8 @@ limit, signal COMPRESSION-LIMIT-EXCEEDED. Return N."
   "Octets STREAM may still read, plus the one that proves a bomb."
   (1+ (- (%limited-limit stream) (%limited-count stream))))
 
-(defmethod stream-element-type ((s limited-input-stream)) '(unsigned-byte 8))
-
 (defmethod trivial-gray-streams:stream-read-byte ((s limited-input-stream))
-  (let ((byte (read-byte (%limited-inner s) nil :eof)))
+  (let ((byte (call-next-method)))
     (unless (eq byte :eof)
       (%count-octets s 1))
     byte))
@@ -162,60 +144,41 @@ limit, signal COMPRESSION-LIMIT-EXCEEDED. Return N."
 (defmethod trivial-gray-streams:stream-read-sequence
     ((s limited-input-stream) sequence start end &key)
   (let* ((end (min (or end (length sequence)) (+ start (%limited-room s))))
-         (stop (read-sequence sequence (%limited-inner s) :start start :end end)))
+         (stop (read-sequence sequence (%wrapped-inner s) :start start :end end)))
     (%count-octets s (- stop start))
     stop))
-
-(defmethod trivial-gray-streams:stream-listen ((s limited-input-stream))
-  (octets-ready-p (%limited-inner s)))
 
 (defmethod stream-read-available ((s limited-input-stream) buffer)
   (let ((room (%limited-room s)))
     (if (<= (length buffer) room)
-        (%count-octets s (stream-read-available (%limited-inner s) buffer))
+        (%count-octets s (call-next-method))
         (let* ((part (make-array room :element-type '(unsigned-byte 8)))
-               (n (stream-read-available (%limited-inner s) part)))
+               (n (stream-read-available (%wrapped-inner s) part)))
           (replace buffer part :end2 n)
           (%count-octets s n)))))
-
-(defmethod close ((s limited-input-stream) &key abort)
-  (close (%limited-inner s) :abort abort)
-  (call-next-method))
 
 ;;; TRAILING-DATA on a stream: a wrapper whose reads apply the policy, so
 ;;; it holds for every backend that calls SIGNAL-TRAILING-DATA.
 
-(defclass trailing-data-input-stream (trivial-gray-streams:fundamental-binary-input-stream)
-  ((inner :initarg :inner :reader %policy-inner)
-   (policy :initarg :policy :reader %policy))
+(defclass trailing-data-input-stream (wrapping-input-stream)
+  ((policy :initarg :policy :reader %policy))
   (:documentation "The octets of INNER, its TRAILING-DATA-WARNINGs handled by
 POLICY (:ERROR or :IGNORE)."))
 
-(defmacro %with-stream-policy ((stream) &body body)
-  `(%call-with-trailing-data (%policy ,stream) (lambda () ,@body)))
+(defmethod trivial-gray-streams:stream-read-byte :around ((s trailing-data-input-stream))
+  (%call-with-trailing-data (%policy s) #'call-next-method))
 
-(defmethod stream-element-type ((s trailing-data-input-stream)) '(unsigned-byte 8))
+(defmethod trivial-gray-streams:stream-read-sequence :around
+  ((s trailing-data-input-stream) sequence start end &key)
+  (declare (ignore sequence start end))
+  (%call-with-trailing-data (%policy s) #'call-next-method))
 
-(defmethod trivial-gray-streams:stream-read-byte ((s trailing-data-input-stream))
-  (%with-stream-policy (s)
-                       (read-byte (%policy-inner s) nil :eof)))
+(defmethod trivial-gray-streams:stream-listen :around ((s trailing-data-input-stream))
+  (%call-with-trailing-data (%policy s) #'call-next-method))
 
-(defmethod trivial-gray-streams:stream-read-sequence
-    ((s trailing-data-input-stream) sequence start end &key)
-  (%with-stream-policy (s)
-                       (read-sequence sequence (%policy-inner s) :start start :end (or end (length sequence)))))
-
-(defmethod trivial-gray-streams:stream-listen ((s trailing-data-input-stream))
-  (%with-stream-policy (s)
-                       (octets-ready-p (%policy-inner s))))
-
-(defmethod stream-read-available ((s trailing-data-input-stream) buffer)
-  (%with-stream-policy (s)
-                       (stream-read-available (%policy-inner s) buffer)))
-
-(defmethod close ((s trailing-data-input-stream) &key abort)
-  (close (%policy-inner s) :abort abort)
-  (call-next-method))
+(defmethod stream-read-available :around ((s trailing-data-input-stream) buffer)
+  (declare (ignore buffer))
+  (%call-with-trailing-data (%policy s) #'call-next-method))
 
 (defun make-decompressing-stream (input &key (algorithm :gzip) max-output
                                           (trailing-data :warn))
@@ -253,6 +216,11 @@ read that reaches the trailing data."
    (uncompressed-size :initarg :uncompressed-size :reader archive-entry-uncompressed-size :initform 0)
    (dos-date :initarg :dos-date :reader archive-entry-dos-date :initform 0)
    (dos-time :initarg :dos-time :reader archive-entry-dos-time :initform 0)
+   (mode :initarg :mode :reader archive-entry-mode :initform nil
+         :documentation "Permission bits (e.g. #o755) from a tar header, or NIL.")
+   (date :initarg :date :initform nil
+         :documentation "Universal time of a tar entry's mtime; zip entries keep NIL and
+ARCHIVE-ENTRY-DATE decodes their DOS fields.")
    (header-offset :initarg :header-offset :reader archive-entry-header-offset :initform 0)))
 
 (defun archive-entry-p (x) (typep x 'archive-entry))
