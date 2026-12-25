@@ -117,6 +117,66 @@ complement). Anything else signals ARCHIVE-ERROR."
 (defun %pax-value (records key)
   (cdr (assoc key records :test #'string=)))
 
+(defun %decode-tar-header (header off pax long-name limit)
+  "Decode the 512-octet HEADER (not a zero block) at offset OFF.
+PAX and LONG-NAME are the pending `x' records and `L' name. LIMIT is the
+number of octets after the header, or NIL when unknown (a stream).
+Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
+:LONG-NAME or :IGNORE (`g' / `K'); SIZE is the data size."
+  (let ((sum (%tar-checksum header))
+        (stored (%octal-field header 148 8)))
+    (unless (= sum stored)
+      (error 'archive-error
+             :message (format nil "corrupt tar checksum at ~d" off))))
+  (let* ((typeflag (code-char (aref header 156)))
+         (pax-size (%pax-value pax "size"))
+         (size (if pax-size
+                   (or (%digits-value (map 'string #'code-char pax-size) 10)
+                       (%corrupt-tar "bad pax size at ~d" off))
+                   (%octal-field header 124 12)))
+         (data-off (+ off 512)))
+    (when (or (minusp size) (and limit (> size limit)))
+      (%corrupt-tar "entry at ~d has size ~d, past the end of the archive or negative"
+                    off size))
+    (case typeflag
+      (#\x (values :pax size nil))
+      (#\L (values :long-name size nil))
+      ((#\g #\K) (values :ignore size nil))
+      (t
+       (let* ((posix-p (and (= (aref header 262) 0)
+                            (string= "ustar" (%ascii-field header 257 6))))
+              (pax-path (%pax-value pax "path"))
+              (full (cond
+                      (pax-path (%tar-decode-name pax-path))
+                      (long-name long-name)
+                      (t (%tar-join-name
+                          (if posix-p (%name-field header 345 155) "")
+                          (%name-field header 0 100)))))
+              (mtime (let ((pax-mtime (%pax-value pax "mtime")))
+                       ;; pax mtime is decimal seconds, maybe with a fraction.
+                       (if pax-mtime
+                           (let ((s (map 'string #'code-char pax-mtime)))
+                             (or (%digits-value (subseq s 0 (or (position #\. s) (length s))) 10)
+                                 (%corrupt-tar "bad pax mtime at ~d" off)))
+                           (%octal-field header 136 12))))
+              (dir-p (or (char= typeflag #\5)
+                         (and (plusp (length full))
+                              (char= (char full (1- (length full))) #\/)))))
+         (values :entry size
+                 (make-instance 'archive-entry
+                                :name full
+                                :directory-p dir-p
+                                :method 0
+                                :uncompressed-size size
+                                :compressed-size size
+                                :header-offset data-off
+                                :mode (%octal-field header 100 8)
+                                :date (+ +unix-epoch+ mtime))))))))
+
+(defun %tar-long-name (data start end)
+  "The GNU `L' long name in DATA[START, END): up to the first NUL."
+  (%tar-decode-name (subseq data start (%field-end data start (- end start)))))
+
 (defun %open-tar-archive (source)
   (let* ((bytes (if (and (vectorp source) (not (stringp source)))
                     source
@@ -132,62 +192,18 @@ complement). Anything else signals ARCHIVE-ERROR."
         (return))
       (when (%zero-block-p bytes off)
         (return))
-      (let* ((header (subseq bytes off (+ off 512)))
-             (sum (%tar-checksum header))
-             (stored (%octal-field header 148 8)))
-        (unless (= sum stored)
-          (error 'archive-error
-                 :message (format nil "corrupt tar checksum at ~d" off)))
-        (let* ((typeflag (code-char (aref header 156)))
-               (pax-size (%pax-value pax "size"))
-               (size (if pax-size
-                         (or (%digits-value (map 'string #'code-char pax-size) 10)
-                             (%corrupt-tar "bad pax size at ~d" off))
-                         (%octal-field header 124 12)))
-               (data-off (+ off 512))
-               (padded (* 512 (ceiling size 512))))
-          (when (or (minusp size) (> (+ data-off size) len))
-            (%corrupt-tar "entry at ~d has size ~d, past the end of the archive or negative"
-                          off size))
-          (case typeflag
-            (#\x (setf pax (%parse-pax-records (subseq bytes data-off (+ data-off size)))))
-            (#\L (setf long-name
-                       (%tar-decode-name
-                        (subseq bytes data-off (%field-end bytes data-off size)))))
-            ((#\g #\K))
-            (t
-             (let* ((posix-p (and (= (aref header 262) 0)
-                                  (string= "ustar" (%ascii-field header 257 6))))
-                    (pax-path (%pax-value pax "path"))
-                    (full (cond
-                            (pax-path (%tar-decode-name pax-path))
-                            (long-name long-name)
-                            (t (%tar-join-name
-                                (if posix-p (%name-field header 345 155) "")
-                                (%name-field header 0 100)))))
-                    (mtime (let ((pax-mtime (%pax-value pax "mtime")))
-                             ;; pax mtime is decimal seconds, maybe with a fraction.
-                             (if pax-mtime
-                                 (let ((s (map 'string #'code-char pax-mtime)))
-                                   (or (%digits-value (subseq s 0 (or (position #\. s) (length s))) 10)
-                                       (%corrupt-tar "bad pax mtime at ~d" off)))
-                                 (%octal-field header 136 12))))
-                    (dir-p (or (char= typeflag #\5)
-                               (and (plusp (length full))
-                                    (char= (char full (1- (length full))) #\/)))))
-               (push (make-instance 'archive-entry
-                                    :name full
-                                    :directory-p dir-p
-                                    :method 0
-                                    :uncompressed-size size
-                                    :compressed-size size
-                                    :header-offset data-off
-                                    :mode (%octal-field header 100 8)
-                                    :date (+ +unix-epoch+ mtime))
-                     entries)
-               (setf pax '()
-                     long-name nil))))
-          (incf off (+ 512 padded)))))
+      (let ((data-off (+ off 512)))
+        (multiple-value-bind (kind size entry)
+            (%decode-tar-header (subseq bytes off data-off) off pax long-name
+                                (- len data-off))
+          (ecase kind
+            (:pax (setf pax (%parse-pax-records (subseq bytes data-off (+ data-off size)))))
+            (:long-name (setf long-name (%tar-long-name bytes data-off (+ data-off size))))
+            (:ignore)
+            (:entry (push entry entries)
+                    (setf pax '()
+                          long-name nil)))
+          (incf off (+ 512 (* 512 (ceiling size 512)))))))
     (setf (tar-archive-entry-list archive) (nreverse entries))
     archive))
 
