@@ -56,6 +56,8 @@
            #:trailing-data-count
            #:+trailing-data-count-limit+
            #:signal-trailing-data
-           #:archive-entry-mode))
+           #:archive-entry-mode
+           #:map-archive-stream
+           #:do-archive-stream))
 
 (in-package #:compression-protocol)
