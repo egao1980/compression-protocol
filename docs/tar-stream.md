@@ -27,7 +27,7 @@ Contract for the team-solve slice. Tests: `tests/tar-stream-test.lisp` (sealed).
 - What `open-archive` refuses on the same bytes, the walk refuses, with the same types: a bad checksum or bad numeric field is an `archive-error`; data cut short (the source ends inside an entry's data) is an `archive-error`, signalled by the read that meets the end (or by the skip after the function returns).
 - What `open-archive` accepts, the walk accepts: the source ending at a block boundary, at the end-of-archive zero block, or inside a header after the first entry ends the walk normally.
 - A cut or damaged gzip / bzip2 stream: the backend's `compression-error`.
-- `:max-size N`: an entry larger than N octets signals `compression-limit-exceeded` before `function` sees it (entries before it were handed out).
+- `:max-size N`: an entry larger than N octets signals `compression-limit-exceeded` before `function` sees it (entries before it were handed out). Restarts (#62): `skip-entry` (exported; function `(skip-entry &optional condition)`) skips the entry's data and goes on with the next header; `continue` hands the entry out anyway.
 - `:format :zip` and unknown formats: a `compression-error` (zip needs its central directory; use `open-archive`).
 
 ## Locked decisions

@@ -104,7 +104,7 @@ Streaming tar (0.15.0, #48): walk a tar from a non-seekable source, one entry at
 - `(map-archive-stream function source &key (format :tar) max-size)` calls FUNCTION with an `archive-entry` and a binary input stream over its data, in archive order; returns NIL. `do-archive-stream` is the macro form.
 - SOURCE: a binary input stream (read forward only, never closed), a pathname or namestring (opened and closed by the call), or an octet vector. FORMAT: the tar names of `open-archive`; gzip / bzip2 go through `make-decompressing-stream`.
 - The entry stream gives the entry's octets, then EOF (`read-byte`, `read-sequence`, `stream-read-available`); it is valid only during the call, and what is left unread is skipped. Closing it leaves the source open. Directories get an empty stream.
-- Same entries and refusals as `open-archive` on the same bytes. Data cut short: `archive-error`. `:max-size N`: a larger entry signals `compression-limit-exceeded` before FUNCTION sees it. `:zip` and unknown formats: `archive-error`.
+- Same entries and refusals as `open-archive` on the same bytes. Data cut short: `archive-error`. `:max-size N`: a larger entry signals `compression-limit-exceeded` before FUNCTION sees it, with restarts `skip-entry` (skip it, keep walking; 0.16.0, #62) and `continue` (hand it out anyway). `:zip` and unknown formats: `archive-error`.
 
 Tar entry types (0.16.0, #63):
 

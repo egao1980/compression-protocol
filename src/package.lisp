@@ -60,6 +60,7 @@
            #:map-archive-stream
            #:do-archive-stream
            #:archive-entry-type
-           #:archive-entry-link-name))
+           #:archive-entry-link-name
+           #:skip-entry))
 
 (in-package #:compression-protocol)

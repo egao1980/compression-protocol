@@ -137,18 +137,27 @@ reads it. DRAIN: read IN to its end after the end of the archive."
             (:long-link (setf long-link (%tar-long-name (record size) 0 size)))
             (:ignore (skip-data size size))
             (:entry
-             (when (and max-size (> size max-size))
-               (error 'compression-limit-exceeded :algorithm :tar :limit max-size))
-             (let* ((visible (if (archive-entry-directory-p entry) 0 size))
-                    (stream (make-instance 'tar-entry-input-stream
-                                           :source in :remaining visible
-                                           :offset off :size size))
-                    (left 0))
-               (unwind-protect (funcall function entry stream)
-                 ;; The stream is dead after the call: reads give EOF.
-                 (setf left (%tar-entry-remaining stream)
-                       (%tar-entry-remaining stream) 0))
-               (skip-data (+ left (- size visible)) size))
+             (let ((skip-p (and max-size (> size max-size)
+                                (restart-case
+                                    (error 'compression-limit-exceeded :algorithm :tar :limit max-size)
+                                  (skip-entry ()
+                                    :report "Skip this entry and go on with the next."
+                                    t)
+                                  (continue ()
+                                    :report "Hand the entry out anyway."
+                                    nil)))))
+               (if skip-p
+                   (skip-data size size)
+                   (let* ((visible (if (archive-entry-directory-p entry) 0 size))
+                          (stream (make-instance 'tar-entry-input-stream
+                                                 :source in :remaining visible
+                                                 :offset off :size size))
+                          (left 0))
+                     (unwind-protect (funcall function entry stream)
+                       ;; The stream is dead after the call: reads give EOF.
+                       (setf left (%tar-entry-remaining stream)
+                             (%tar-entry-remaining stream) 0))
+                     (skip-data (+ left (- size visible)) size))))
              (setf pax '()
                    long-name nil
                    long-link nil)))
@@ -182,7 +191,9 @@ directory), valid only during the call. Octets left unread are skipped.
 SOURCE: a binary input stream (read forward only, never closed), a pathname
 or namestring (opened and closed here) or an octet vector. FORMAT: :TAR /
 :USTAR, :TAR.GZ / :TGZ, :TAR.BZ2 / :TBZ2 / :TBZ. MAX-SIZE: an entry larger
-than this signals COMPRESSION-LIMIT-EXCEEDED before FUNCTION sees it.
+than this signals COMPRESSION-LIMIT-EXCEEDED before FUNCTION sees it, with
+restarts SKIP-ENTRY (skip it, go on with the next) and CONTINUE (hand it
+out anyway).
 Return NIL."
   (check-type max-size (or null (integer 0)))
   (let ((codec (%tar-stream-codec format))
