@@ -255,6 +255,9 @@ read that reaches the trailing data."
    (dos-time :initarg :dos-time :reader archive-entry-dos-time :initform 0)
    (mode :initarg :mode :reader archive-entry-mode :initform nil
          :documentation "Permission bits (e.g. #o755) from a tar header, or NIL.")
+   (date :initarg :date :initform nil
+         :documentation "Universal time of a tar entry's mtime; zip entries keep NIL and
+ARCHIVE-ENTRY-DATE decodes their DOS fields.")
    (header-offset :initarg :header-offset :reader archive-entry-header-offset :initform 0)))
 
 (defun archive-entry-p (x) (typep x 'archive-entry))

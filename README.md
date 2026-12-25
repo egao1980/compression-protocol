@@ -88,6 +88,11 @@ Tar modes (0.14.0, #47):
 - A tar entry may add `:mode`: `("bin/run" data :mode #o755)`. Default `#o644`, `#o755` for a directory, as before. Outside 0 to `#o7777777` signals `archive-error`.
 - `archive-entry-mode` reads the header's mode back (NIL for zip entries).
 
+Tar dates (0.14.0, #50):
+
+- `write-archive-bytes … :format :tar` (`:ustar`, `:tar.gz`) honours `:date`, archive-wide and per entry, as zip does. Default 1980-01-01 00:00, so two writes of the same entries are equal; before 0.14.0 tar stamped the current time. Dates before 1970 signal `archive-error`.
+- `archive-entry-date` returns a tar entry's mtime (pax `mtime` when present) as a universal time. Before 0.14.0 it decoded the mtime as DOS bit fields (wrong date or NIL). `archive-entry-dos-date` / `-dos-time` are 0 on tar entries.
+
 CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.
 
 ## Damaged data
