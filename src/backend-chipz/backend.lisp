@@ -20,7 +20,7 @@
                       :documentation "True: zero octets between members are skipped.")))
 
 (defvar *codecs* (make-hash-table)
-  "Algorithm keyword (aliases too) → its CHIPZ-CODEC.")
+  "Algorithm keyword → its CHIPZ-CODEC. Aliases resolve in the protocol.")
 
 (defun %codec (algorithm)
   (or (gethash algorithm *codecs*)
@@ -304,59 +304,57 @@ ready. A member cut short signals chipz's PREMATURE-END-OF-STREAM."
 ;;; already there decodes to, so a flushed block reaches the reader before
 ;;; the next one arrives.
 
-(defmacro define-chipz-codec (name (&key aliases)
-                              &key inflate deflate empty members magic skip-zero-padding)
-  "Declare algorithm NAME (and ALIASES): chipz format INFLATE decodes it;
+(defmacro define-chipz-codec (name &key inflate deflate empty members magic skip-zero-padding)
+  "Declare algorithm NAME: chipz format INFLATE decodes it;
 DEFLATE, a salza2 compressor class, encodes it (EMPTY: the encoding of no
 data). MEMBERS: a file holds several members end to end, each starting
 with MAGIC (octets, strings, characters, (LOW . HIGH) ranges);
 SKIP-ZERO-PADDING: zero octets between them are skipped. Defines the
-protocol's *-USING-ALGORITHM methods for NAME and each alias."
+protocol's *-USING-ALGORITHM methods for NAME; the protocol maps aliases
+(:x-gzip, :bz2) to NAME before dispatch."
   `(progn
-     (let ((codec (make-instance 'chipz-codec
-                                 :name ,name :inflate ',inflate :deflate ',deflate
-                                 :empty ,(and empty
-                                              `(coerce ,empty '(simple-array (unsigned-byte 8) (*))))
-                                 :members ,members :magic (%magic-octets ',magic)
-                                 :skip-zero-padding ,skip-zero-padding)))
-       (dolist (algorithm '(,name ,@aliases))
-         (setf (gethash algorithm *codecs*) codec)))
-     ,@(loop for algorithm in (cons name aliases)
-             append `((defmethod decompress-using-algorithm
-                          ((algorithm (eql ,algorithm)) data &key)
-                        (%translating-chipz-errors (algorithm)
-                          (%members-decompress algorithm (ensure-octets data))))
-                      (defmethod make-decompressing-stream-using-algorithm
-                          ((algorithm (eql ,algorithm)) input &key)
-                        (%members-stream algorithm :source input))
-                      ,@(when deflate
-                          `((defmethod compress-using-algorithm
-                                ((algorithm (eql ,algorithm)) data &key level)
-                              (declare (ignore level))
-                              (%compress (%codec algorithm) data))
-                            (defmethod make-compressing-stream-using-algorithm
-                                ((algorithm (eql ,algorithm)) output &key level)
-                              (declare (ignore level))
-                              (salza2:make-compressing-stream ',deflate output))))))
+     (setf (gethash ,name *codecs*)
+           (make-instance 'chipz-codec
+                          :name ,name :inflate ',inflate :deflate ',deflate
+                          :empty ,(and empty
+                                       `(coerce ,empty '(simple-array (unsigned-byte 8) (*))))
+                          :members ,members :magic (%magic-octets ',magic)
+                          :skip-zero-padding ,skip-zero-padding))
+     (defmethod decompress-using-algorithm
+         ((algorithm (eql ,name)) data &key)
+       (%translating-chipz-errors (algorithm)
+         (%members-decompress algorithm (ensure-octets data))))
+     (defmethod make-decompressing-stream-using-algorithm
+         ((algorithm (eql ,name)) input &key)
+       (%members-stream algorithm :source input))
+     ,@(when deflate
+         `((defmethod compress-using-algorithm
+               ((algorithm (eql ,name)) data &key level)
+             (declare (ignore level))
+             (%compress (%codec algorithm) data))
+           (defmethod make-compressing-stream-using-algorithm
+               ((algorithm (eql ,name)) output &key level)
+             (declare (ignore level))
+             (salza2:make-compressing-stream ',deflate output))))
      ,name))
 
-(define-chipz-codec :gzip (:aliases (:x-gzip))
-  :inflate chipz:gzip :deflate salza2:gzip-compressor
+(define-chipz-codec :gzip
+    :inflate chipz:gzip :deflate salza2:gzip-compressor
   :empty #(#x1f #x8b #x08 #x00 #x00 #x00 #x00 #x00 #x00 #xff
            #x03 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00 #x00)
   :members t :magic (#x1f #x8b) :skip-zero-padding t)
 
-(define-chipz-codec :zlib ()
-  :inflate chipz:zlib :deflate salza2:zlib-compressor
+(define-chipz-codec :zlib
+    :inflate chipz:zlib :deflate salza2:zlib-compressor
   :empty #(#x78 #x9c #x03 #x00 #x00 #x00 #x00 #x01))
 
-(define-chipz-codec :deflate ()
-  :inflate chipz:deflate :deflate salza2:deflate-compressor
+(define-chipz-codec :deflate
+    :inflate chipz:deflate :deflate salza2:deflate-compressor
   :empty #(#x03 #x00))
 
 ;;; bzip2: "BZh" and a block size digit 1-9.
-(define-chipz-codec :bzip2 (:aliases (:bz2))
-  :inflate chipz:bzip2 :members t :magic ("BZh" (#\1 . #\9)))
+(define-chipz-codec :bzip2
+    :inflate chipz:bzip2 :members t :magic ("BZh" (#\1 . #\9)))
 
 (defun use-chipz-backend ()
   (setf *compression-backend* :chipz)

@@ -10,6 +10,8 @@ Codecs + zip archives for [cl-stack](https://github.com/egao1980/cl-stack). HTTP
 `:br` / `:zstd` / `:snappy` come from `cl-stack-brotli` / `cl-stack-zstd` / `cl-stack-snappy`
 (eql methods on `compress-using-algorithm`). Nick `stack-compression`.
 
+Aliases (0.16.0, backend 0.7.0, #60): `compress`, `decompress` and `make-*-stream` map `:x-gzip` → `:gzip`, `:bz2` → `:bzip2`, `:zstandard` → `:zstd`, `:brotli` → `:br`, `:x-snappy` → `:snappy` before dispatch. A backend defines one method per algorithm; conditions name the resolved algorithm.
+
 ```lisp
 (asdf:load-system "compression-backend-chipz")
 (compression-protocol:decompress
@@ -104,7 +106,13 @@ Streaming tar (0.15.0, #48): walk a tar from a non-seekable source, one entry at
 - `(map-archive-stream function source &key (format :tar) max-size)` calls FUNCTION with an `archive-entry` and a binary input stream over its data, in archive order; returns NIL. `do-archive-stream` is the macro form.
 - SOURCE: a binary input stream (read forward only, never closed), a pathname or namestring (opened and closed by the call), or an octet vector. FORMAT: the tar names of `open-archive`; gzip / bzip2 go through `make-decompressing-stream`.
 - The entry stream gives the entry's octets, then EOF (`read-byte`, `read-sequence`, `stream-read-available`); it is valid only during the call, and what is left unread is skipped. Closing it leaves the source open. Directories get an empty stream.
-- Same entries and refusals as `open-archive` on the same bytes. Data cut short: `archive-error`. `:max-size N`: a larger entry signals `compression-limit-exceeded` before FUNCTION sees it. `:zip` and unknown formats: `archive-error`.
+- Same entries and refusals as `open-archive` on the same bytes. Data cut short: `archive-error`. `:max-size N`: a larger entry signals `compression-limit-exceeded` before FUNCTION sees it, with restarts `skip-entry` (skip it, keep walking; 0.16.0, #62) and `continue` (hand it out anyway). `:zip` and unknown formats: `archive-error`.
+
+Tar entry types (0.16.0, #63):
+
+- `archive-entry-type`: `:file`, `:directory`, `:symlink`, `:hardlink` or `:other` (FIFO, device, unknown typeflag); NIL for zip entries. Before 0.16.0 links read as empty files.
+- `archive-entry-link-name`: a link's target (ustar field, GNU `K` long link, pax `linkpath`), else NIL.
+- Same on `open-archive` and `do-archive-stream`. Tests: CPython `tarfile` fixtures (`tests/fixtures/python_link_types.py`), GNU and pax: 9 of 9 entries agree on both paths.
 
 Internals (0.14.0, backend 0.6.2): archive writers and `ensure-octets` / bounded `decompress` collect octets in bulk through `buffer-protocol` (#52); zip records are declared once for reader and writer (#53); the Gray wrapper streams share one base (#51); the chipz backend declares each algorithm in one form (#56). Output bytes are unchanged.
 

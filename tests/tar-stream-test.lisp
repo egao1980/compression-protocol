@@ -184,6 +184,40 @@ pieces, all of them ready."
     (ok (equal '("small") names) "the entry past the limit is never handed out")
     (ok (= 2 (length (%walk bytes :format :tar :max-size 10))))))
 
+;;; compression-protocol#62: SKIP-ENTRY and CONTINUE restarts on :max-size.
+
+(defparameter *big-middle*
+  (write-archive-bytes `(("one" "1") ("big" ,(make-string 2000 :initial-element #\b))
+                         ("three" "333"))
+                       :format :tar))
+
+(defun %names-with-handler (handler &rest args)
+  "(name octet-count) of each entry the walk of *BIG-MIDDLE* hands out, with HANDLER
+bound for COMPRESSION-LIMIT-EXCEEDED."
+  (let ((seen '()))
+    (handler-bind ((compression-limit-exceeded handler))
+      (apply #'map-archive-stream
+             (lambda (e s) (push (list (archive-entry-name e) (length (%slurp s))) seen))
+             (%sequential *big-middle* :chunk 100)
+             :format :tar :max-size 100 args))
+    (nreverse seen)))
+
+(deftest tar-stream-skip-entry-restart
+  (ok (equal '(("one" 1) ("three" 3))
+             (%names-with-handler (lambda (c) (skip-entry c))))
+      "skip-entry drops the big entry and the walk goes on")
+  (ok (equal '(("one" 1) ("three" 3))
+             (%names-with-handler (lambda (c) (declare (ignore c))
+                                    (invoke-restart 'skip-entry))))))
+
+(deftest tar-stream-continue-restart
+  (ok (equal '(("one" 1) ("big" 2000) ("three" 3))
+             (%names-with-handler #'continue))
+      "continue hands the entry out anyway"))
+
+(deftest skip-entry-without-restart-returns-nil
+  (ok (null (skip-entry))))
+
 (deftest tar-stream-refuses-zip-and-unknown-formats
   (let ((zip (write-archive-bytes '(("a" "abc")) :format :zip)))
     (ok (signals (map-archive-stream (lambda (e s) (declare (ignore e s))) zip :format :zip)

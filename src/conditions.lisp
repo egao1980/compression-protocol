@@ -21,6 +21,14 @@ library's own condition when it wraps one (chipz's DECOMPRESSION-ERROR)."))
                      (compression-error-algorithm c)
                      (compression-limit-exceeded-limit c)))))
 
+(defun skip-entry (&optional condition)
+  "Invoke the SKIP-ENTRY restart for CONDITION, or return NIL when there is none.
+MAP-ARCHIVE-STREAM offers it around COMPRESSION-LIMIT-EXCEEDED for an entry
+past :MAX-SIZE: the entry's data is skipped and the walk goes on with the next."
+  (let ((restart (find-restart 'skip-entry condition)))
+    (when restart
+      (invoke-restart restart))))
+
 (define-condition archive-error (compression-error) ()
   (:documentation "A damaged or unsupported archive: a structure past the end
 of the data, a bad signature, an entry whose CRC-32 or size does not match

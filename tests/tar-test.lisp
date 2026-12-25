@@ -242,3 +242,34 @@
   (ok (signals (write-archive-bytes '(("a" "x")) :format :tar
                                                  :date (encode-universal-time 0 0 0 1 1 1969 0))
                'archive-error)))
+
+;;; compression-protocol#63: entry type and link name, against CPython tarfile.
+
+(defparameter *python-links*
+  (with-open-file (in (%fixture "python-links.sexp")) (read in))
+  "(:name :type :link) of each entry of tests/fixtures/python-links-*.tar as
+CPython tarfile reads it (python_link_types.py).")
+
+(defun %entry-row (entry)
+  "ENTRY as a python-links.sexp row; tarfile drops a directory's trailing slash."
+  (list :name (string-right-trim "/" (archive-entry-name entry))
+        :type (archive-entry-type entry)
+        :link (archive-entry-link-name entry)))
+
+(deftest-parametrize tar-entry-type-and-link-name
+    ((fixture) ("python-links-gnu.tar") ("python-links-pax.tar"))
+  (let ((archive (open-archive (%fixture fixture) :format :tar))
+        (walked '()))
+    (ok (equal *python-links* (mapcar #'%entry-row (archive-entries archive))))
+    (do-archive-stream ((entry stream) (%fixture fixture))
+      (declare (ignore stream))
+      (push (%entry-row entry) walked))
+    (ok (equal *python-links* (nreverse walked)))))
+
+(deftest archive-entry-type-of-written-entries
+  (let ((tar (open-archive (write-archive-bytes '(("a" "x") ("d/" "")) :format :tar)
+                           :format :tar))
+        (zip (open-archive (write-archive-bytes '(("a" "x")) :format :zip))))
+    (ok (equal '(:file :directory) (mapcar #'archive-entry-type (archive-entries tar))))
+    (ok (equal '(nil nil) (mapcar #'archive-entry-link-name (archive-entries tar))))
+    (ok (null (archive-entry-type (first (archive-entries zip)))))))

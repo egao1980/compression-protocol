@@ -91,7 +91,8 @@ reads it. DRAIN: read IN to its end after the end of the archive."
         (scratch nil)
         (off 0)              ; offset of HEADER in the tar
         (pax '())            ; records of a pending pax `x' header
-        (long-name nil))     ; name of a pending GNU `L' header
+        (long-name nil)      ; name of a pending GNU `L' header
+        (long-link nil))     ; link name of a pending GNU `K' header
     (labels ((scratch ()
                (or scratch
                    (setf scratch (make-array 4096 :element-type '(unsigned-byte 8)))))
@@ -129,26 +130,37 @@ reads it. DRAIN: read IN to its end after the end of the archive."
                   (%zero-block-p header 0))
           (return))
         (multiple-value-bind (kind size entry)
-            (%decode-tar-header header off pax long-name nil)
+            (%decode-tar-header header off pax long-name long-link nil)
           (ecase kind
             (:pax (setf pax (%parse-pax-records (record size))))
             (:long-name (setf long-name (%tar-long-name (record size) 0 size)))
+            (:long-link (setf long-link (%tar-long-name (record size) 0 size)))
             (:ignore (skip-data size size))
             (:entry
-             (when (and max-size (> size max-size))
-               (error 'compression-limit-exceeded :algorithm :tar :limit max-size))
-             (let* ((visible (if (archive-entry-directory-p entry) 0 size))
-                    (stream (make-instance 'tar-entry-input-stream
-                                           :source in :remaining visible
-                                           :offset off :size size))
-                    (left 0))
-               (unwind-protect (funcall function entry stream)
-                 ;; The stream is dead after the call: reads give EOF.
-                 (setf left (%tar-entry-remaining stream)
-                       (%tar-entry-remaining stream) 0))
-               (skip-data (+ left (- size visible)) size))
+             (let ((skip-p (and max-size (> size max-size)
+                                (restart-case
+                                    (error 'compression-limit-exceeded :algorithm :tar :limit max-size)
+                                  (skip-entry ()
+                                    :report "Skip this entry and go on with the next."
+                                    t)
+                                  (continue ()
+                                    :report "Hand the entry out anyway."
+                                    nil)))))
+               (if skip-p
+                   (skip-data size size)
+                   (let* ((visible (if (archive-entry-directory-p entry) 0 size))
+                          (stream (make-instance 'tar-entry-input-stream
+                                                 :source in :remaining visible
+                                                 :offset off :size size))
+                          (left 0))
+                     (unwind-protect (funcall function entry stream)
+                       ;; The stream is dead after the call: reads give EOF.
+                       (setf left (%tar-entry-remaining stream)
+                             (%tar-entry-remaining stream) 0))
+                     (skip-data (+ left (- size visible)) size))))
              (setf pax '()
-                   long-name nil)))
+                   long-name nil
+                   long-link nil)))
           (let ((pad (- (* 512 (ceiling size 512)) size)))
             ;; A source cut inside the padding ends the walk, as OPEN-ARCHIVE.
             (when (< (skip pad) pad)
@@ -179,7 +191,9 @@ directory), valid only during the call. Octets left unread are skipped.
 SOURCE: a binary input stream (read forward only, never closed), a pathname
 or namestring (opened and closed here) or an octet vector. FORMAT: :TAR /
 :USTAR, :TAR.GZ / :TGZ, :TAR.BZ2 / :TBZ2 / :TBZ. MAX-SIZE: an entry larger
-than this signals COMPRESSION-LIMIT-EXCEEDED before FUNCTION sees it.
+than this signals COMPRESSION-LIMIT-EXCEEDED before FUNCTION sees it, with
+restarts SKIP-ENTRY (skip it, go on with the next) and CONTINUE (hand it
+out anyway).
 Return NIL."
   (check-type max-size (or null (integer 0)))
   (let ((codec (%tar-stream-codec format))
