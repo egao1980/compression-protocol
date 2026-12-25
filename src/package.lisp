@@ -58,6 +58,8 @@
            #:signal-trailing-data
            #:archive-entry-mode
            #:map-archive-stream
-           #:do-archive-stream))
+           #:do-archive-stream
+           #:archive-entry-type
+           #:archive-entry-link-name))
 
 (in-package #:compression-protocol)

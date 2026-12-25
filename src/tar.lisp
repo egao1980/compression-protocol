@@ -117,12 +117,26 @@ complement). Anything else signals ARCHIVE-ERROR."
 (defun %pax-value (records key)
   (cdr (assoc key records :test #'string=)))
 
-(defun %decode-tar-header (header off pax long-name limit)
+(defun %tar-entry-type (typeflag name)
+  "The ARCHIVE-ENTRY-TYPE of TYPEFLAG. A regular file whose NAME ends in a
+slash is a directory (pre-POSIX tars, as Python tarfile reads them)."
+  (case typeflag
+    ((#\0 #\Nul #\7)
+     (if (and (plusp (length name)) (char= (char name (1- (length name))) #\/))
+         :directory
+         :file))
+    (#\5 :directory)
+    (#\2 :symlink)
+    (#\1 :hardlink)
+    (t :other)))
+
+(defun %decode-tar-header (header off pax long-name long-link limit)
   "Decode the 512-octet HEADER (not a zero block) at offset OFF.
-PAX and LONG-NAME are the pending `x' records and `L' name. LIMIT is the
-number of octets after the header, or NIL when unknown (a stream).
+PAX, LONG-NAME and LONG-LINK are the pending `x' records, `L' name and `K'
+link name. LIMIT is the number of octets after the header, or NIL when
+unknown (a stream).
 Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
-:LONG-NAME or :IGNORE (`g' / `K'); SIZE is the data size."
+:LONG-NAME, :LONG-LINK or :IGNORE (`g'); SIZE is the data size."
   (let ((sum (%tar-checksum header))
         (stored (%octal-field header 148 8)))
     (unless (= sum stored)
@@ -141,7 +155,8 @@ Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
     (case typeflag
       (#\x (values :pax size nil))
       (#\L (values :long-name size nil))
-      ((#\g #\K) (values :ignore size nil))
+      (#\K (values :long-link size nil))
+      (#\g (values :ignore size nil))
       (t
        (let* ((posix-p (and (= (aref header 262) 0)
                             (string= "ustar" (%ascii-field header 257 6))))
@@ -159,13 +174,18 @@ Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
                              (or (%digits-value (subseq s 0 (or (position #\. s) (length s))) 10)
                                  (%corrupt-tar "bad pax mtime at ~d" off)))
                            (%octal-field header 136 12))))
-              (dir-p (or (char= typeflag #\5)
-                         (and (plusp (length full))
-                              (char= (char full (1- (length full))) #\/)))))
+              (type (%tar-entry-type typeflag full))
+              (link (when (member type '(:symlink :hardlink))
+                      (let ((pax-link (%pax-value pax "linkpath")))
+                        (cond (pax-link (%tar-decode-name pax-link))
+                              (long-link long-link)
+                              (t (%name-field header 157 100)))))))
          (values :entry size
                  (make-instance 'archive-entry
                                 :name full
-                                :directory-p dir-p
+                                :type type
+                                :link-name link
+                                :directory-p (eq type :directory)
                                 :method 0
                                 :uncompressed-size size
                                 :compressed-size size
@@ -174,7 +194,7 @@ Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
                                 :date (+ +unix-epoch+ mtime))))))))
 
 (defun %tar-long-name (data start end)
-  "The GNU `L' long name in DATA[START, END): up to the first NUL."
+  "The GNU `L' long name or `K' link name in DATA[START, END): up to the first NUL."
   (%tar-decode-name (subseq data start (%field-end data start (- end start)))))
 
 (defun %open-tar-archive (source)
@@ -186,7 +206,8 @@ Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
          (off 0)
          (len (length bytes))
          (pax '())          ; records of a pending pax `x' header
-         (long-name nil))   ; name of a pending GNU `L' header
+         (long-name nil)    ; name of a pending GNU `L' header
+         (long-link nil))   ; link name of a pending GNU `K' header
     (loop
       (when (> (+ off 512) len)
         (return))
@@ -194,15 +215,17 @@ Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
         (return))
       (let ((data-off (+ off 512)))
         (multiple-value-bind (kind size entry)
-            (%decode-tar-header (subseq bytes off data-off) off pax long-name
+            (%decode-tar-header (subseq bytes off data-off) off pax long-name long-link
                                 (- len data-off))
           (ecase kind
             (:pax (setf pax (%parse-pax-records (subseq bytes data-off (+ data-off size)))))
             (:long-name (setf long-name (%tar-long-name bytes data-off (+ data-off size))))
+            (:long-link (setf long-link (%tar-long-name bytes data-off (+ data-off size))))
             (:ignore)
             (:entry (push entry entries)
                     (setf pax '()
-                          long-name nil)))
+                          long-name nil
+                          long-link nil)))
           (incf off (+ 512 (* 512 (ceiling size 512)))))))
     (setf (tar-archive-entry-list archive) (nreverse entries))
     archive))

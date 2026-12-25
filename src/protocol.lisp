@@ -210,6 +210,11 @@ read that reaches the trailing data."
 (defclass archive-entry ()
   ((name :initarg :name :reader archive-entry-name)
    (directory-p :initarg :directory-p :reader archive-entry-directory-p :initform nil)
+   (type :initarg :type :reader archive-entry-type :initform nil
+         :documentation "What a tar entry is: :FILE, :DIRECTORY, :SYMLINK, :HARDLINK or
+:OTHER (FIFO, device, an unknown typeflag). NIL for zip entries.")
+   (link-name :initarg :link-name :reader archive-entry-link-name :initform nil
+              :documentation "The target of a tar :SYMLINK or :HARDLINK entry, else NIL.")
    (method :initarg :method :reader archive-entry-method :initform 0)
    (crc :initarg :crc :reader archive-entry-crc :initform 0)
    (compressed-size :initarg :compressed-size :reader archive-entry-compressed-size :initform 0)

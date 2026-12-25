@@ -106,6 +106,12 @@ Streaming tar (0.15.0, #48): walk a tar from a non-seekable source, one entry at
 - The entry stream gives the entry's octets, then EOF (`read-byte`, `read-sequence`, `stream-read-available`); it is valid only during the call, and what is left unread is skipped. Closing it leaves the source open. Directories get an empty stream.
 - Same entries and refusals as `open-archive` on the same bytes. Data cut short: `archive-error`. `:max-size N`: a larger entry signals `compression-limit-exceeded` before FUNCTION sees it. `:zip` and unknown formats: `archive-error`.
 
+Tar entry types (0.16.0, #63):
+
+- `archive-entry-type`: `:file`, `:directory`, `:symlink`, `:hardlink` or `:other` (FIFO, device, unknown typeflag); NIL for zip entries. Before 0.16.0 links read as empty files.
+- `archive-entry-link-name`: a link's target (ustar field, GNU `K` long link, pax `linkpath`), else NIL.
+- Same on `open-archive` and `do-archive-stream`. Tests: CPython `tarfile` fixtures (`tests/fixtures/python_link_types.py`), GNU and pax: 9 of 9 entries agree on both paths.
+
 Internals (0.14.0, backend 0.6.2): archive writers and `ensure-octets` / bounded `decompress` collect octets in bulk through `buffer-protocol` (#52); zip records are declared once for reader and writer (#53); the Gray wrapper streams share one base (#51); the chipz backend declares each algorithm in one form (#56). Output bytes are unchanged.
 
 CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.
