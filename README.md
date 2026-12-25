@@ -93,6 +93,8 @@ Tar dates (0.14.0, #50):
 - `write-archive-bytes … :format :tar` (`:ustar`, `:tar.gz`) honours `:date`, archive-wide and per entry, as zip does. Default 1980-01-01 00:00, so two writes of the same entries are equal; before 0.14.0 tar stamped the current time. Dates before 1970 signal `archive-error`.
 - `archive-entry-date` returns a tar entry's mtime (pax `mtime` when present) as a universal time. Before 0.14.0 it decoded the mtime as DOS bit fields (wrong date or NIL). `archive-entry-dos-date` / `-dos-time` are 0 on tar entries.
 
+Internals (0.14.0, backend 0.6.2): archive writers and `ensure-octets` / bounded `decompress` collect octets in bulk through `buffer-protocol` (#52); zip records are declared once for reader and writer (#53); the Gray wrapper streams share one base (#51); the chipz backend declares each algorithm in one form (#56). Output bytes are unchanged.
+
 CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.
 
 ## Damaged data
