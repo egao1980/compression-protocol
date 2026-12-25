@@ -4,7 +4,7 @@ Codecs + zip archives for [cl-stack](https://github.com/egao1980/cl-stack). HTTP
 
 | System | Role |
 |--------|------|
-| `compression-protocol` | `compress` / `decompress`, stream GFs, `open-archive` (`:zip` `:tar` `:tar.gz` `:tar.bz2`) |
+| `compression-protocol` | `compress` / `decompress`, stream GFs, `open-archive` (`:zip` `:tar` `:tar.gz` `:tar.bz2`), `map-archive-stream` / `do-archive-stream` (tar, sequential) |
 | `compression-backend-chipz` | **Default** — chipz + salza2 for `:gzip` `:zlib` `:deflate`; chipz inflate for `:bzip2` |
 
 `:br` / `:zstd` / `:snappy` come from `cl-stack-brotli` / `cl-stack-zstd` / `cl-stack-snappy`
@@ -92,6 +92,19 @@ Tar dates (0.14.0, #50):
 
 - `write-archive-bytes … :format :tar` (`:ustar`, `:tar.gz`) honours `:date`, archive-wide and per entry, as zip does. Default 1980-01-01 00:00, so two writes of the same entries are equal; before 0.14.0 tar stamped the current time. Dates before 1970 signal `archive-error`.
 - `archive-entry-date` returns a tar entry's mtime (pax `mtime` when present) as a universal time. Before 0.14.0 it decoded the mtime as DOS bit fields (wrong date or NIL). `archive-entry-dos-date` / `-dos-time` are 0 on tar entries.
+
+Streaming tar (0.15.0, #48): walk a tar from a non-seekable source, one entry at a time, without holding an entry or the archive.
+
+```lisp
+(compression-protocol:do-archive-stream ((entry stream) #p"layer.tar.gz" :format :tar.gz)
+  (format t "~a ~d~%" (compression-protocol:archive-entry-name entry)
+          (compression-protocol:archive-entry-uncompressed-size entry)))
+```
+
+- `(map-archive-stream function source &key (format :tar) max-size)` calls FUNCTION with an `archive-entry` and a binary input stream over its data, in archive order; returns NIL. `do-archive-stream` is the macro form.
+- SOURCE: a binary input stream (read forward only, never closed), a pathname or namestring (opened and closed by the call), or an octet vector. FORMAT: the tar names of `open-archive`; gzip / bzip2 go through `make-decompressing-stream`.
+- The entry stream gives the entry's octets, then EOF (`read-byte`, `read-sequence`, `stream-read-available`); it is valid only during the call, and what is left unread is skipped. Closing it leaves the source open. Directories get an empty stream.
+- Same entries and refusals as `open-archive` on the same bytes. Data cut short: `archive-error`. `:max-size N`: a larger entry signals `compression-limit-exceeded` before FUNCTION sees it. `:zip` and unknown formats: `archive-error`.
 
 Internals (0.14.0, backend 0.6.2): archive writers and `ensure-octets` / bounded `decompress` collect octets in bulk through `buffer-protocol` (#52); zip records are declared once for reader and writer (#53); the Gray wrapper streams share one base (#51); the chipz backend declares each algorithm in one form (#56). Output bytes are unchanged.
 
