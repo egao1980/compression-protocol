@@ -10,6 +10,8 @@ Codecs + zip archives for [cl-stack](https://github.com/egao1980/cl-stack). HTTP
 `:br` / `:zstd` / `:snappy` come from `cl-stack-brotli` / `cl-stack-zstd` / `cl-stack-snappy`
 (eql methods on `compress-using-algorithm`). Nick `stack-compression`.
 
+Aliases (0.16.0, backend 0.7.0, #60): `compress`, `decompress` and `make-*-stream` map `:x-gzip` → `:gzip`, `:bz2` → `:bzip2`, `:zstandard` → `:zstd`, `:brotli` → `:br`, `:x-snappy` → `:snappy` before dispatch. A backend defines one method per algorithm; conditions name the resolved algorithm.
+
 ```lisp
 (asdf:load-system "compression-backend-chipz")
 (compression-protocol:decompress

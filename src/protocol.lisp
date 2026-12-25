@@ -56,11 +56,21 @@ itself. Every call accepts the key, since the default method names it."))
          :algorithm algorithm
          :message (format nil "no decompressing stream for ~s" algorithm)))
 
+(defparameter *algorithm-aliases*
+  '((:x-gzip . :gzip) (:bz2 . :bzip2) (:zstandard . :zstd) (:brotli . :br)
+    (:x-snappy . :snappy))
+  "Other names of an algorithm → the name backends specialise on.")
+
+(defun %algorithm (algorithm)
+  "ALGORITHM, its alias resolved: what the *-USING-ALGORITHM GFs see."
+  (or (cdr (assoc algorithm *algorithm-aliases*)) algorithm))
+
 (defun compress (data &key (algorithm :gzip) level)
   "Compress DATA (octets, string, or stream) with ALGORITHM.
-   ALGORITHM is :gzip, :deflate, :zlib, :br, :zstd, or :snappy.
-   :bzip2 / :bz2 are decompress-only in the chipz backend."
-  (compress-using-algorithm algorithm data :level level))
+   ALGORITHM is :gzip, :deflate, :zlib, :br, :zstd, or :snappy; aliases
+   (:x-gzip, :bz2, :zstandard, :brotli, :x-snappy) resolve before dispatch.
+   :bzip2 is decompress-only in the chipz backend."
+  (compress-using-algorithm (%algorithm algorithm) data :level level))
 
 (defun %call-with-trailing-data (policy thunk)
   "THUNK's values, with POLICY (:WARN, :ERROR or :IGNORE) applied to the
@@ -88,12 +98,13 @@ TRAILING-DATA: what octets after the last stream that do not start another
 one do (see TRAILING-DATA). :WARN (default): a TRAILING-DATA-WARNING, then
 the decoded data unless a handler transfers control; :ERROR: a
 TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
-  (%call-with-trailing-data
-   trailing-data
-   (lambda ()
-     (if max-output
-         (%bounded-decompress data algorithm max-output)
-         (decompress-using-algorithm algorithm data)))))
+  (let ((algorithm (%algorithm algorithm)))
+    (%call-with-trailing-data
+     trailing-data
+     (lambda ()
+       (if max-output
+           (%bounded-decompress data algorithm max-output)
+           (decompress-using-algorithm algorithm data))))))
 
 (defun %bounded-decompress (data algorithm max-output)
   (check-type max-output (integer 0))
@@ -111,7 +122,7 @@ TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
 
 (defun make-compressing-stream (output &key (algorithm :gzip) level)
   "Return a binary output stream: writes are compressed into OUTPUT."
-  (make-compressing-stream-using-algorithm algorithm output :level level))
+  (make-compressing-stream-using-algorithm (%algorithm algorithm) output :level level))
 
 ;;; MAX-OUTPUT on a stream: a counting wrapper, so every backend honours it.
 
@@ -191,10 +202,11 @@ read that reaches the trailing data."
   (check-type trailing-data (member :warn :error :ignore))
   (when max-output
     (check-type max-output (integer 0)))
-  (let ((stream (if max-output
-                    (make-decompressing-stream-using-algorithm algorithm input
-                                                               :max-output max-output)
-                    (make-decompressing-stream-using-algorithm algorithm input))))
+  (let* ((algorithm (%algorithm algorithm))
+         (stream (if max-output
+                     (make-decompressing-stream-using-algorithm algorithm input
+                                                                :max-output max-output)
+                     (make-decompressing-stream-using-algorithm algorithm input))))
     (unless (eq trailing-data :warn)
       (setf stream (make-instance 'trailing-data-input-stream
                                   :inner stream :policy trailing-data)))

@@ -231,3 +231,18 @@ duration21")
                        (o "6789") :crc (compression-protocol:crc32 (o "12345")))))
     (ok (= (compression-protocol:crc32 (o "345"))
            (compression-protocol:crc32 (o "123456789") :start 2 :end 5)))))
+
+;;; compression-protocol#60: aliases resolve in the protocol, before dispatch.
+
+(deftest-parametrize aliases-resolve-before-dispatch
+    ((alias real) (:x-gzip :gzip) (:bz2 :bzip2))
+  (let* ((encoded (if (eq real :bzip2) *hello-lf-bz2* (compress "hello" :algorithm alias)))
+         (decoded (decompress encoded :algorithm real)))
+    (ok (equalp decoded (decompress encoded :algorithm alias)))
+    (ok (equalp decoded (%stream-decode alias encoded)))
+    (ok (= 1 (length (compute-applicable-methods #'decompress-using-algorithm
+                                                 (list alias encoded))))
+        "the backend defines no method for the alias")))
+
+(deftest x-gzip-compresses-as-gzip
+  (ok (equalp (compress "abc" :algorithm :gzip) (compress "abc" :algorithm :x-gzip))))
