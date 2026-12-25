@@ -70,8 +70,7 @@
                  'archive-error)
         "entry offset"))
   (ok (signals (compression-protocol::%put-u16
-                (make-array 0 :element-type '(unsigned-byte 8)
-                              :adjustable t :fill-pointer 0)
+                (buffer-protocol:make-octet-builder)
                 #x10000)
                'archive-error)
       "a field never masks a value"))
