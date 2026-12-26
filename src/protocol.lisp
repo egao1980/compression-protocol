@@ -110,8 +110,7 @@ TRAILING-DATA-ERROR; :IGNORE: the decoded data, no condition."
   (check-type max-output (integer 0))
   (let* ((input (if (streamp data)
                     data
-                    (make-instance 'in-memory-octet-input-stream
-                                   :inner (buffer-protocol:make-octet-input-stream (ensure-octets data)))))
+                    (buffer-protocol:make-octet-input-stream (ensure-octets data))))
          (stream (make-decompressing-stream-using-algorithm algorithm input
                                                             :max-output max-output)))
     (handler-case (buffer-protocol:read-stream-octets stream :max max-output

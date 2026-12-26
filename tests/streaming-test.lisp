@@ -108,4 +108,10 @@
                                             :max-output (length raw)))))
       (ok (< (car calls) 1000)
           (format nil "~D STREAM-READ-BYTE dispatches for ~D compressed octets"
-                  (car calls) (length gzipped))))))
+                  (car calls) (length gzipped))))
+    (testing "a caller's own in-memory octet stream"
+      (let ((*stream-read-byte-calls* (list 0)))
+        (ok (equalp raw (decompress (buffer-protocol:make-octet-input-stream gzipped)
+                                    :algorithm :gzip :max-output (length raw))))
+        (ok (< (car *stream-read-byte-calls*) 1000)
+            (format nil "~D STREAM-READ-BYTE dispatches" (car *stream-read-byte-calls*)))))))
