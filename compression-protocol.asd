@@ -1,9 +1,9 @@
 (defsystem "compression-protocol"
-  :version "0.16.0"
+  :version "0.16.1"
   :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("encoding-protocol" (:version "buffer-protocol" "0.4.0") "trivial-gray-streams")
+  :depends-on ("encoding-protocol" (:version "buffer-protocol" "0.5.0") "trivial-gray-streams")
   :properties (:cl-repo (:ci (:with ("compression-backend-chipz"))))
   :serial t
   :pathname "src"

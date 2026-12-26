@@ -210,9 +210,7 @@ Return NIL."
          (with-open-file (in source :element-type '(unsigned-byte 8))
            (walk in)))
         (vector
-         (walk (make-instance 'in-memory-octet-input-stream
-                              :inner (buffer-protocol:make-octet-input-stream
-                                      (ensure-octets source)))))))
+         (walk (buffer-protocol:make-octet-input-stream (ensure-octets source))))))
     nil))
 
 (defmacro do-archive-stream (((entry stream) source &rest keys &key format max-size)

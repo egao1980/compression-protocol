@@ -85,19 +85,11 @@
   (call-next-method))
 
 ;;; A BUFFER-PROTOCOL octet input stream reads an octet vector already in
-;;; memory: READ-SEQUENCE never waits. Its class is not exported yet
-;;; (buffer-protocol#15), so STREAM-READ-AVAILABLE cannot specialize on it;
-;;; bounded DECOMPRESS wraps it in this adapter, whose bulk read is one
-;;; READ-SEQUENCE instead of a READ-BYTE and a LISTEN per octet. A caller's
-;;; stream is not wrapped: its READ-SEQUENCE may wait.
+;;; memory: READ-SEQUENCE never waits, so the bulk read is one READ-SEQUENCE
+;;; instead of a READ-BYTE and a LISTEN per octet.
 
-(defclass in-memory-octet-input-stream (wrapping-input-stream)
-  ()
-  (:documentation "A bulk-readable view of a non-blocking INNER octet stream,
-for the octets BOUNDED DECOMPRESS reads from a vector."))
-
-(defmethod stream-read-available ((s in-memory-octet-input-stream) buffer)
-  (read-sequence buffer (%wrapped-inner s)))
+(defmethod stream-read-available ((s buffer-protocol:octet-input-stream) buffer)
+  (read-sequence buffer s))
 
 (defun octets-ready-p (stream)
   "True when an octet of STREAM can be read without waiting: CL:LISTEN, and
