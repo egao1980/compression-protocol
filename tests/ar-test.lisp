@@ -165,6 +165,89 @@
      ('("a" :directory)))
   (ok (signals (write-archive-bytes (list entry) :format :ar) 'archive-error)))
 
+;;; compression-protocol#68: long names, written with :LONG-NAMES.
+
+(defparameter *awkward-names*
+  (list "short" "with space" "fifteen-bytes-a" "sixteen-bytes-ab"
+        "a-name-of-more-than-sixteen-bytes.txt" "a long name with spaces.txt"
+        (format nil "~a~c.txt" (make-string 14 :initial-element #\n) (code-char #xE9))
+        (make-string 300 :initial-element #\x))
+  "Names around the 16-byte field, with spaces and past 255 bytes.")
+
+(defparameter *gnu-long-names*
+  (%ascii "!<arch>|"
+          "//                                              18        `|"
+          "sixteen-bytes-ab/|"
+          "a b/            0           0     0     100644  1         `|"
+          "1|"
+          "/0              0           0     0     100644  2         `|"
+          "22"))
+
+(defparameter *bsd-long-names*
+  (%ascii "!<arch>|"
+          "#1/3            0           0     0     100644  4         `|"
+          "a b1"
+          "#1/16           0           0     0     100644  18        `|"
+          "sixteen-bytes-ab22"
+          "c               0           0     0     100644  0         `|"))
+
+(deftest ar-long-names-known-bytes
+  (let ((epoch (encode-universal-time 0 0 0 1 1 1970 0)))
+    (ok (equalp *gnu-long-names*
+                (write-archive-bytes '(("a b" "1") ("sixteen-bytes-ab" "22"))
+                                     :format :ar :long-names :gnu :date epoch)))
+    (ok (equalp *bsd-long-names*
+                (write-archive-bytes '(("a b" "1") ("sixteen-bytes-ab" "22") ("c" ""))
+                                     :format :ar :long-names :bsd :date epoch)))))
+
+(deftest ar-long-names-gnu-rewrites-gnu-ar
+  "ar rcD output, except that it writes the mode without its file type bits."
+  (let* ((theirs (%file-octets (%fixture "gnu-names.a")))
+         (ours (write-archive-bytes (%ar-contents theirs)
+                                    :format :ar :long-names :gnu
+                                    :date (encode-universal-time 0 0 0 1 1 1970 0)))
+         (mode (%ascii "100644  ")))
+    (loop for start = (search mode ours)
+          while start do (replace ours (%ascii "644     ") :start1 start))
+    (ok (equalp theirs ours))))
+
+(deftest-parametrize ar-long-names-roundtrip
+    ((convention) :ids ("gnu" "bsd")
+     (:gnu)
+     (:bsd))
+  (let* ((entries (loop for name in *awkward-names*
+                        for i from 0
+                        collect (list name (make-string i :initial-element #\d))))
+         (bytes (write-archive-bytes entries :format :ar :long-names convention)))
+    (ok (equal entries (%ar-contents bytes)))
+    (ok (equalp (%listing bytes :ar) (%walk (%sequential bytes :chunk 7) :format :ar)))
+    (ok (equalp bytes (write-archive-bytes entries :format :ar :long-names convention)))
+    (testing "names no convention holds"
+      (dolist (name (list "" "a/b" (format nil "a~%b") (format nil "a~cb" (code-char 0))))
+        (ok (signals (write-archive-bytes `((,name "x")) :format :ar :long-names convention)
+                     'ar-name-error))))
+    (testing "use-value"
+      (ok (equal '(("a b" "x"))
+                 (%ar-contents
+                  (handler-bind ((ar-name-error (lambda (c) (use-value "a b" c))))
+                    (write-archive-bytes '(("a/b" "x")) :format :ar
+                                                        :long-names convention))))))))
+
+(deftest ar-long-names-default-refuses
+  (ok (signals (write-archive-bytes '(("a b" "x")) :format :ar :long-names nil)
+               'ar-name-error))
+  (ok (signals (write-archive-bytes '(("a" "x")) :format :ar :long-names :sysv)
+               'archive-error)))
+
+(deftest-parametrize ar-symbol-table-name-is-refused
+    ((convention) :ids ("none" "gnu" "bsd")
+     (nil)
+     (:gnu)
+     (:bsd))
+  ;; Readers, this one too, drop a member of that name.
+  (ok (signals (write-archive-bytes '(("__.SYMDEF" "x")) :format :ar :long-names convention)
+               'ar-name-error)))
+
 (deftest-parametrize ar-damaged
     ((bytes) :ids ("nothing" "magic" "thin" "header-cut" "header-end" "size" "data-cut"
                    "long-name-without-table" "bsd-name-longer-than-data")
@@ -267,6 +350,34 @@
                    (ok (equal names (mapcar #'archive-entry-name (archive-entries archive))))
                    (ok (every (lambda (n) (equalp (%file-octets (file n)) (read-entry archive n)))
                               names)))))))))))
+
+(defun %gnu-ar-p ()
+  (let ((version (ignore-errors
+                   (uiop:run-program '("ar" "--version") :output :string))))
+    (and version (search "GNU" version) t)))
+
+(deftest ar-live-long-names
+  "GNU ar reads both conventions, Apple's its own."
+  (if (not (%tool-reads-p "ar" "t"))
+      (%skip-tool "ar")
+      (dolist (convention (if (%gnu-ar-p) '(:gnu :bsd) '(:bsd)))
+        (testing (format nil "~(~a~)" convention)
+          (%call-with-directory
+           (lambda (dir)
+             (let ((names '("short" "with space" "fifteen-bytes-a" "sixteen-bytes-ab"
+                            "a-name-of-more-than-sixteen-bytes.txt"
+                            "a long name with spaces.txt")))
+               (%write-octets (write-archive-bytes (mapcar (lambda (n) (list n n)) names)
+                                                   :format :ar :long-names convention)
+                              (merge-pathnames "ours.a" dir))
+               (ok (equal names
+                          (mapcar (lambda (line) (string-right-trim '(#\Return) line))
+                                  (uiop:run-program '("ar" "t" "ours.a")
+                                                    :directory dir :output :lines))))
+               (uiop:run-program '("ar" "x" "ours.a") :directory dir)
+               (ok (every (lambda (n)
+                            (equalp (%ascii n) (%file-octets (merge-pathnames n dir))))
+                          names)))))))))
 
 (deftest ar-live-dpkg-deb
   (if (not (%tool-reads-p "dpkg-deb" "--info"))
