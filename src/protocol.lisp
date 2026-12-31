@@ -223,7 +223,7 @@ read that reaches the trailing data."
    (directory-p :initarg :directory-p :reader archive-entry-directory-p :initform nil)
    (type :initarg :type :reader archive-entry-type :initform nil
          :documentation "What a tar entry is: :FILE, :DIRECTORY, :SYMLINK, :HARDLINK or
-:OTHER (FIFO, device, an unknown typeflag). NIL for zip entries.")
+:OTHER (FIFO, device, an unknown typeflag). :FILE for ar, NIL for zip entries.")
    (link-name :initarg :link-name :reader archive-entry-link-name :initform nil
               :documentation "The target of a tar :SYMLINK or :HARDLINK entry, else NIL.")
    (method :initarg :method :reader archive-entry-method :initform 0)
@@ -233,17 +233,18 @@ read that reaches the trailing data."
    (dos-date :initarg :dos-date :reader archive-entry-dos-date :initform 0)
    (dos-time :initarg :dos-time :reader archive-entry-dos-time :initform 0)
    (mode :initarg :mode :reader archive-entry-mode :initform nil
-         :documentation "Permission bits (e.g. #o755) from a tar header, or NIL.")
+         :documentation "Permission bits (e.g. #o755) from a tar or ar header, or NIL.")
    (date :initarg :date :initform nil
-         :documentation "Universal time of a tar entry's mtime; zip entries keep NIL and
-ARCHIVE-ENTRY-DATE decodes their DOS fields.")
+         :documentation "Universal time of a tar or ar entry's mtime; zip entries keep NIL
+and ARCHIVE-ENTRY-DATE decodes their DOS fields.")
    (header-offset :initarg :header-offset :reader archive-entry-header-offset :initform 0)))
 
 (defun archive-entry-p (x) (typep x 'archive-entry))
 
 (defgeneric open-archive (source &key format max-size)
   (:documentation "Open SOURCE (pathname, namestring, octet vector or binary
-   stream) as an archive. FORMAT defaults to :zip. MAX-SIZE, when given,
+   stream) as an archive. FORMAT: :zip (default), :tar / :ustar, :tar.gz /
+   :tgz, :tar.bz2 / :tbz2 / :tbz or :ar. MAX-SIZE, when given,
    bounds the inflated size of a :tar.gz or :tar.bz2 archive: past it,
    COMPRESSION-LIMIT-EXCEEDED, without inflating more than MAX-SIZE + 1
    bytes. Other formats are read as they are and ignore it; bound their

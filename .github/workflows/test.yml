@@ -11,6 +11,14 @@ jobs:
   test:
     uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
 
+  # Parity with the real ar and dpkg-deb (#66): the ci-base container has no
+  # ar, the hosted Ubuntu VM has both.
+  test-ar:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+    with:
+      os-json: '["ubuntu-latest"]'
+      ci-image: ""
+      env: AR_PARITY=required
   # chipz has Gray streams on ABCL since 0.8.5 (#27).
   test-abcl:
     uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main

@@ -4,7 +4,7 @@ Codecs + zip archives for [cl-stack](https://github.com/egao1980/cl-stack). HTTP
 
 | System | Role |
 |--------|------|
-| `compression-protocol` | `compress` / `decompress`, stream GFs, `open-archive` (`:zip` `:tar` `:tar.gz` `:tar.bz2`), `map-archive-stream` / `do-archive-stream` (tar, sequential) |
+| `compression-protocol` | `compress` / `decompress`, stream GFs, `open-archive` (`:zip` `:tar` `:tar.gz` `:tar.bz2` `:ar`), `map-archive-stream` / `do-archive-stream` (tar and ar, sequential) |
 | `compression-backend-chipz` | **Default** — chipz + salza2 for `:gzip` `:zlib` `:deflate`; chipz inflate for `:bzip2` |
 
 `:br` / `:zstd` / `:snappy` come from `cl-stack-brotli` / `cl-stack-zstd` / `cl-stack-snappy`
@@ -104,7 +104,7 @@ Streaming tar (0.15.0, #48): walk a tar from a non-seekable source, one entry at
 ```
 
 - `(map-archive-stream function source &key (format :tar) max-size)` calls FUNCTION with an `archive-entry` and a binary input stream over its data, in archive order; returns NIL. `do-archive-stream` is the macro form.
-- SOURCE: a binary input stream (read forward only, never closed), a pathname or namestring (opened and closed by the call), or an octet vector. FORMAT: the tar names of `open-archive`; gzip / bzip2 go through `make-decompressing-stream`.
+- SOURCE: a binary input stream (read forward only, never closed), a pathname or namestring (opened and closed by the call), or an octet vector. FORMAT: the tar names of `open-archive`, or `:ar` (0.17.0); gzip / bzip2 go through `make-decompressing-stream`.
 - The entry stream gives the entry's octets, then EOF (`read-byte`, `read-sequence`, `stream-read-available`); it is valid only during the call, and what is left unread is skipped. Closing it leaves the source open. Directories get an empty stream.
 - Same entries and refusals as `open-archive` on the same bytes. Data cut short: `archive-error`. `:max-size N`: a larger entry signals `compression-limit-exceeded` before FUNCTION sees it, with restarts `skip-entry` (skip it, keep walking; 0.16.0, #62) and `continue` (hand it out anyway). `:zip` and unknown formats: `archive-error`.
 
@@ -114,6 +114,21 @@ Tar entry types (0.16.0, #63):
 - `archive-entry-link-name`: a link's target (ustar field, GNU `K` long link, pax `linkpath`), else NIL.
 - Same on `open-archive` and `do-archive-stream`. Tests: CPython `tarfile` fixtures (`tests/fixtures/python_link_types.py`), GNU and pax: 9 of 9 entries agree on both paths.
 
+ar archives (0.17.0, #66): the common `ar` format as `dpkg-deb` writes it, for `.deb` packages.
+
+```lisp
+(compression-protocol:write-archive-bytes
+ `(("debian-binary" ,(format nil "2.0~%"))
+   ("control.tar.gz" ,control)
+   ("data.tar.gz" ,data))
+ :format :ar)
+```
+
+- Entries: `(name data &key mode date uid gid)`. Defaults: mode `#o644`, the archive's `:date` (1980-01-01 00:00), uid and gid 0, so two writes of the same entries are equal. A value its header field cannot hold, or a `:directory`, signals `archive-error`.
+- A name is 1 to 16 UTF-8 bytes with no space, `/` or control character. Otherwise `ar-name-error` (an `archive-error`; readers `ar-name-error-name`, `ar-name-error-reason`), with a `use-value` restart that takes another name. GNU `ar` itself keeps only 15 bytes of a 16-byte name written this way, so stay at 15 for files it must read.
+- `open-archive`, `read-entry`, `map-archive-stream` and `do-archive-stream` take `:ar`. They also read GNU long names (`//` table) and BSD ones (`#1/N`), and skip a GNU or BSD symbol table (`/`, `__.SYMDEF`). Thin archives signal `archive-error`.
+- Not written: long names, symbol tables, thin archives.
+- Tests: a `dpkg-deb` package rewritten from its members is byte-identical (`tests/fixtures/ar_fixtures.sh`). Where the tools are on PATH, `ar` lists and extracts our output, we read `ar rcS` output, and `dpkg-deb --info` / `--contents` accept a `.deb` built here. The CI job `test-ar` requires both tools.
 Internals (0.14.0, backend 0.6.2): archive writers and `ensure-octets` / bounded `decompress` collect octets in bulk through `buffer-protocol` (#52); zip records are declared once for reader and writer (#53); the Gray wrapper streams share one base (#51); the chipz backend declares each algorithm in one form (#56). Output bytes are unchanged.
 
 CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.

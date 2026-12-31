@@ -6,9 +6,11 @@
 ;;; extended header (`:tar') or signal TAR-NAME-ERROR (`:ustar'). The
 ;;; reader also takes pax `path'/`size' and GNU `L' long names.
 
-(defclass tar-archive (archive)
-  ((bytes :initarg :bytes :reader tar-archive-bytes)
-   (entries :initform nil :accessor tar-archive-entry-list)))
+(defclass octets-archive (archive)
+  ((bytes :initarg :bytes :reader %octets-archive-bytes)
+   (entries :initform nil :accessor %octets-archive-entries))
+  (:documentation "An archive held as BYTES, each entry's data verbatim at its
+header-offset: tar and ar."))
 
 (defconstant +tar-name-width+ 100)
 (defconstant +tar-prefix-width+ 155)
@@ -42,9 +44,12 @@ else ISO-8859-1, which never fails."
 none. Spaces are part of the name."
   (%tar-decode-name (subseq bytes start (%field-end bytes start len))))
 
-(defun %corrupt-tar (format-control &rest args)
+(defun %corrupt-archive (format format-control &rest args)
   (error 'archive-error
-         :message (format nil "corrupt tar: ~?" format-control args)))
+         :message (format nil "corrupt ~(~a~): ~?" format format-control args)))
+
+(defun %corrupt-tar (format-control &rest args)
+  (apply #'%corrupt-archive :tar format-control args))
 
 (defun %digits-value (string radix)
   "STRING's value as unsigned digits of RADIX, or NIL when it is empty or has
@@ -201,7 +206,7 @@ Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
   (let* ((bytes (if (and (vectorp source) (not (stringp source)))
                     source
                     (%source-bytes source)))
-         (archive (make-instance 'tar-archive :format :tar :bytes bytes))
+         (archive (make-instance 'octets-archive :format :tar :bytes bytes))
          (entries '())
          (off 0)
          (len (length bytes))
@@ -227,33 +232,35 @@ Values KIND SIZE ENTRY: KIND is :ENTRY (ENTRY an ARCHIVE-ENTRY), :PAX,
                           long-name nil
                           long-link nil)))
           (incf off (+ 512 (* 512 (ceiling size 512)))))))
-    (setf (tar-archive-entry-list archive) (nreverse entries))
+    (setf (%octets-archive-entries archive) (nreverse entries))
     archive))
 
-(defmethod archive-entries ((archive tar-archive))
-  (copy-list (tar-archive-entry-list archive)))
+(defmethod archive-entries ((archive octets-archive))
+  (copy-list (%octets-archive-entries archive)))
 
-(defun %find-tar-entry (archive entry)
+(defun %find-octets-entry (archive entry)
   (if (archive-entry-p entry)
       entry
-      (or (find entry (tar-archive-entry-list archive)
+      (or (find entry (%octets-archive-entries archive)
                 :key #'archive-entry-name :test #'string=)
-          (error 'archive-error :message (format nil "tar entry not found: ~a" entry)))))
+          (error 'archive-error
+                 :message (format nil "~(~a~) entry not found: ~a"
+                                  (archive-format archive) entry)))))
 
-(defmethod read-entry ((archive tar-archive) entry &key max-size)
-  (let ((ent (%find-tar-entry archive entry)))
+(defmethod read-entry ((archive octets-archive) entry &key max-size)
+  (let ((ent (%find-octets-entry archive entry)))
     (when (archive-entry-directory-p ent)
       (error 'archive-error
              :message (format nil "not a file entry: ~a" (archive-entry-name ent))))
     (let ((off (archive-entry-header-offset ent))
           (size (archive-entry-uncompressed-size ent))
-          (bytes (tar-archive-bytes archive)))
+          (bytes (%octets-archive-bytes archive)))
       (when (and max-size (> size max-size))
-        (error 'compression-limit-exceeded :algorithm :tar :limit max-size))
+        (error 'compression-limit-exceeded :algorithm (archive-format archive)
+                                           :limit max-size))
       (when (> (+ off size) (length bytes))
-        (error 'archive-error
-               :message (format nil "corrupt tar: ~a runs past the end of the archive"
-                                (archive-entry-name ent))))
+        (%corrupt-archive (archive-format archive) "~a runs past the end of the archive"
+                          (archive-entry-name ent)))
       (subseq bytes off (+ off size)))))
 
 ;;; Writing
@@ -428,7 +435,8 @@ fit ustar signals TAR-NAME-ERROR."
     ((:zip) :zip)
     ((:tar :ustar) :tar)
     ((:tar.gz :tgz) :tar.gz)
-    ((:tar.bz2 :tbz2 :tbz) :tar.bz2)))
+    ((:tar.bz2 :tbz2 :tbz) :tar.bz2)
+    ((:ar) :ar)))
 
 (defmethod open-archive (source &key (format :zip) max-size)
   (let ((fmt (%canonical-archive-format format)))
@@ -439,20 +447,28 @@ fit ustar signals TAR-NAME-ERROR."
         (:zip (%open-zip-archive source))
         (:tar (%open-tar-archive source))
         (:tar.gz (%open-tar-archive (inflated :gzip)))
-        (:tar.bz2 (%open-tar-archive (inflated :bzip2)))))))
+        (:tar.bz2 (%open-tar-archive (inflated :bzip2)))
+        (:ar (%open-ar-archive source))))))
 
 (defun write-archive-bytes (entries &key (format :zip) (zip64 :auto)
                                       (method :stored) (date +dos-epoch+))
-  "Build an archive as a byte vector. FORMAT :zip, :tar, :ustar or :tar.gz.
+  "Build an archive as a byte vector. FORMAT :zip, :tar, :ustar, :tar.gz or
+   :ar.
    ENTRIES is a list of (name string-or-octets &key date); a zip entry may
-   add :method, a tar entry :mode (permission bits, default #o644, #o755
-   for a directory; read back with ARCHIVE-ENTRY-MODE).
+   add :method, a tar or ar entry :mode (permission bits, default #o644,
+   #o755 for a directory; read back with ARCHIVE-ENTRY-MODE), an ar entry
+   :uid and :gid (default 0).
    :tar.bz2 write is unsupported. Tar names are
    UTF-8: :tar adds a pax header for a name that ustar cannot hold, :ustar
    signals TAR-NAME-ERROR for it instead.
+   :ar is the common ar format as dpkg-deb writes it, for .deb packages. A
+   name is at most 16 UTF-8 bytes without spaces or `/', else AR-NAME-ERROR:
+   the GNU and BSD long-name extensions are read, never written. GNU ar
+   itself keeps only 15 bytes of a 16-byte name written this way.
    DATE: a universal time read as UTC (default 1980-01-01 00:00, so output
    is deterministic), the archive-wide default an entry's :date overrides;
-   ARCHIVE-ENTRY-DATE reads it back. Zip: years 1980-2107, tar: 1970 on.
+   ARCHIVE-ENTRY-DATE reads it back. Zip: years 1980-2107, tar and ar: 1970
+   on.
    Zip only: METHOD :stored (default) or :deflate (zipfile.ZIP_DEFLATED),
    an archive-wide default too. ZIP64 :auto
    writes ZIP64 records where a size or offset reaches 4 GiB or there are
@@ -465,4 +481,5 @@ fit ustar signals TAR-NAME-ERROR."
       (:tar.bz2
        (error 'unsupported-algorithm
               :algorithm format
-              :message "write-archive-bytes: no bzip2 compressor")))))
+              :message "write-archive-bytes: no bzip2 compressor"))
+      (:ar (%write-ar-bytes entries :date date)))))

@@ -376,8 +376,8 @@ outside 1980-2107 signal ARCHIVE-ERROR (zipfile: ValueError)."
             (logior (ash h 11) (ash mi 5) (floor s 2)))))
 
 (defun archive-entry-date (entry)
-  "ENTRY's modification time as a universal time (UTC): a tar entry's mtime,
-a zip entry's DOS date and time, or NIL when those are not a valid date
+  "ENTRY's modification time as a universal time (UTC): a tar or ar entry's
+mtime, a zip entry's DOS date and time, or NIL when those are not a valid date
 (e.g. zero, as zip writers before 0.10.0 left them)."
   (or (slot-value entry 'date)
       (let ((date (archive-entry-dos-date entry))
