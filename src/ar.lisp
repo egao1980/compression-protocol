@@ -3,13 +3,17 @@
 ;;; ar(5), the common format: the global header, then members of a 60-byte
 ;;; ASCII header and their data, padded with a line feed to an even offset.
 ;;; Written as dpkg-deb writes a .deb: space-padded names with no trailing `/',
-;;; the mode with its regular-file bits. Read also: GNU names (trailing `/',
-;;; `//' table) and BSD names (`#1/N'). A symbol table (GNU `/' and `/SYM64/',
-;;; BSD `__.SYMDEF...') is skipped; thin archives are refused.
+;;; the mode with its regular-file bits; or, with :LONG-NAMES, with GNU names
+;;; (trailing `/', `//' table) or BSD ones (`#1/N'). All three are read. A
+;;; symbol table (GNU `/' and `/SYM64/', BSD `__.SYMDEF...') is skipped; thin
+;;; archives are refused.
 
 (defconstant +ar-header-size+ 60)
 (defconstant +ar-regular-file+ #o100000
   "S_IFREG, the file type bits of a member's mode.")
+
+(defparameter +ar-bsd-symbol-table+ "__.SYMDEF"
+  "What the name of a BSD symbol table starts with.")
 
 (defun %ar-magic ()
   (%utf-8-octets (format nil "!<arch>~c" (code-char 10))))
@@ -70,7 +74,7 @@
         (flet ((hand-out (name name-size)
                  ;; NAME-SIZE octets of the data were the name (BSD).
                  (let ((data-size (- size name-size)))
-                   (if (eql 0 (search "__.SYMDEF" name)) ; the BSD symbol table
+                   (if (eql 0 (search +ar-bsd-symbol-table+ name)) ; the BSD symbol table
                        (%skip-data in data-size buffer :ar off size)
                        (%hand-out-entry
                         function
@@ -121,23 +125,28 @@
 
 ;;; Writing
 
-(defun %ar-name-problem (name)
-  "Why NAME cannot be an ar member name, or NIL."
+(defun %ar-name-problem (name long-names)
+  "Why NAME cannot be an ar member name under the LONG-NAMES convention, or NIL."
   (cond
     ((%tar-name-problem name))
-    ((find-if (lambda (c) (or (find c " /") (< (char-code c) 32))) name)
-     "the name contains a space, `/' or a control character")
+    ((find-if (lambda (c) (or (char= c #\/) (< (char-code c) 32))) name)
+     "the name contains `/' or a control character")
+    ((eql 0 (search +ar-bsd-symbol-table+ name))
+     "readers take the name for a symbol table")
+    (long-names nil)
+    ((find #\Space name)
+     "the name contains a space, which needs :LONG-NAMES :GNU or :BSD")
     ((> (length (%utf-8-octets name)) 16)
-     (format nil "~:d UTF-8 bytes do not fit the 16-byte name field"
+     (format nil "~:d UTF-8 bytes do not fit the 16-byte name field without :LONG-NAMES :GNU or :BSD"
              (length (%utf-8-octets name))))))
 
-(defun %ar-name-octets (given)
+(defun %ar-name-octets (given long-names)
   "GIVEN as the octets of a member name, or AR-NAME-ERROR; the USE-VALUE
 restart retries with another name."
   (loop
     (restart-case
         (let* ((name (string given))
-               (problem (%ar-name-problem name)))
+               (problem (%ar-name-problem name long-names)))
           (unless problem
             (return (%utf-8-octets name)))
           (error 'ar-name-error :name given :reason problem))
@@ -149,11 +158,61 @@ restart retries with another name."
                        (list (read-line *query-io*)))
         (setf given new-name)))))
 
-(defun %write-ar-bytes (entries &key (date +dos-epoch+))
+(defun %push-ar-member (out field prefix payload &key (date "") (uid "") (gid "") (mode ""))
+  "Append a member: FIELD is its name field, PREFIX octets go before PAYLOAD."
+  (let ((size (+ (length prefix) (length payload)))
+        (line-feed (%utf-8-octets (string (code-char 10)))))
+    (unless (<= size 9999999999)
+      (error 'archive-error
+             :message (format nil "ar member of ~:d bytes exceeds the size field" size)))
+    (%push-octets field out)
+    (%push-octets (%utf-8-octets (format nil "~va~12a~6a~6a~8a~10a`" (- 16 (length field)) ""
+                                         date uid gid mode size))
+                  out)
+    (%push-octets line-feed out)
+    (%push-octets prefix out)
+    (%push-octets payload out)
+    (when (oddp size)
+      (%push-octets line-feed out))))
+
+(defun %ar-gnu-names (names)
+  "The name field of each of NAMES as GNU ar writes it: `name/', or `/offset'
+into the table that is the second value, NIL when no name needs it."
+  (let* ((table (buffer-protocol:make-octet-builder))
+         (offset 0)
+         (fields (loop for name in names
+                       collect (cond
+                                 ((< (length name) 16)
+                                  (concatenate '(simple-array (unsigned-byte 8) (*))
+                                               name (%utf-8-octets "/")))
+                                 (t
+                                  (%push-octets name table)
+                                  (%push-octets (%utf-8-octets (format nil "/~c" (code-char 10)))
+                                                table)
+                                  (prog1 (%utf-8-octets (format nil "/~d" offset))
+                                    (incf offset (+ 2 (length name)))))))))
+    ;; Unlike a member's, the table's padding counts in its size.
+    (when (oddp offset)
+      (%push-octets (%utf-8-octets (string (code-char 10))) table))
+    (values fields (when (plusp offset) (buffer-protocol:builder-octets table)))))
+
+(defun %ar-bsd-name (name)
+  "Values: NAME's name field and the octets that go before the data. A 16-byte
+name goes there too, because GNU ar would read 15 of it from the field."
+  (if (or (> (length name) 15) (find 32 name))
+      (values (%utf-8-octets (format nil "#1/~d" (length name))) name)
+      (values name #())))
+
+(defun %write-ar-bytes (entries &key (date +dos-epoch+) long-names)
   "ENTRIES as ar octets: (name data &key mode date uid gid). DATE is the
-archive-wide default an entry's :date overrides."
-  (let ((out (buffer-protocol:make-octet-builder)))
-    (%push-octets (%ar-magic) out)
+archive-wide default an entry's :date overrides. LONG-NAMES: see
+WRITE-ARCHIVE-BYTES."
+  (unless (member long-names '(nil :gnu :bsd))
+    (error 'archive-error
+           :message (format nil "ar :long-names ~s is not NIL, :GNU or :BSD" long-names)))
+  (let ((out (buffer-protocol:make-octet-builder))
+        (names '())
+        (members '()))                  ; (payload . header keys) of each entry
     (dolist (given entries)
       (destructuring-bind (name data &key (mode #o644) ((:date entry-date) date)
                                        (uid 0) (gid 0))
@@ -167,20 +226,23 @@ archive-wide default an entry's :date overrides."
           (check entry-date `(integer ,+unix-epoch+) "date")
           (check uid '(integer 0 999999) "uid")
           (check gid '(integer 0 999999) "gid")
-          (check data '(or string vector) "data")
-          (let ((payload (ensure-octets data))
-                (name-octets (%ar-name-octets name)))
-            (check (length payload) '(integer 0 9999999999) "size")
-            (%push-octets name-octets out)
-            (%push-octets
-             (%utf-8-octets
-              (format nil "~va~12a~6a~6a~8a~10a`~c"
-                      (- 16 (length name-octets)) ""
-                      (- entry-date +unix-epoch+) uid gid
-                      (format nil "~o" (logior +ar-regular-file+ mode))
-                      (length payload) (code-char 10)))
-             out)
-            (%push-octets payload out)
-            (when (oddp (length payload))
-              (%push-octets (%utf-8-octets (string (code-char 10))) out))))))
+          (check data '(or string vector) "data"))
+        (push (%ar-name-octets name long-names) names)
+        (push (list (ensure-octets data)
+                    :date (- entry-date +unix-epoch+) :uid uid :gid gid
+                    :mode (format nil "~o" (logior +ar-regular-file+ mode)))
+              members)))
+    (setf names (nreverse names)
+          members (nreverse members))
+    (%push-octets (%ar-magic) out)
+    (when (eq long-names :gnu)
+      (multiple-value-bind (fields table) (%ar-gnu-names names)
+        (setf names fields)
+        (when table
+          (%push-ar-member out (%utf-8-octets "//") #() table))))
+    (loop for name in names
+          for (payload . header) in members
+          do (multiple-value-bind (field prefix)
+                 (if (eq long-names :bsd) (%ar-bsd-name name) (values name #()))
+               (apply #'%push-ar-member out field prefix payload header)))
     (buffer-protocol:builder-octets out)))

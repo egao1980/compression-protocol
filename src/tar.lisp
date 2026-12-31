@@ -451,7 +451,7 @@ fit ustar signals TAR-NAME-ERROR."
         (:ar (%open-ar-archive source))))))
 
 (defun write-archive-bytes (entries &key (format :zip) (zip64 :auto)
-                                      (method :stored) (date +dos-epoch+))
+                                      (method :stored) (date +dos-epoch+) long-names)
   "Build an archive as a byte vector. FORMAT :zip, :tar, :ustar, :tar.gz or
    :ar.
    ENTRIES is a list of (name string-or-octets &key date); a zip entry may
@@ -462,9 +462,13 @@ fit ustar signals TAR-NAME-ERROR."
    UTF-8: :tar adds a pax header for a name that ustar cannot hold, :ustar
    signals TAR-NAME-ERROR for it instead.
    :ar is the common ar format as dpkg-deb writes it, for .deb packages. A
-   name is at most 16 UTF-8 bytes without spaces or `/', else AR-NAME-ERROR:
-   the GNU and BSD long-name extensions are read, never written. GNU ar
-   itself keeps only 15 bytes of a 16-byte name written this way.
+   name is at most 16 UTF-8 bytes without spaces or `/', else AR-NAME-ERROR.
+   Ar only: LONG-NAMES :gnu or :bsd writes names of any length, spaces
+   allowed, by that ar's convention. :gnu ends every name with `/' and keeps
+   those over 15 bytes in a table; :bsd puts a name over 15 bytes or with a
+   space before the member's data. OPEN-ARCHIVE reads all three. Leave it NIL
+   for a .deb and for names every ar reads; GNU ar keeps 15 bytes of a
+   16-byte name written without it.
    DATE: a universal time read as UTC (default 1980-01-01 00:00, so output
    is deterministic), the archive-wide default an entry's :date overrides;
    ARCHIVE-ENTRY-DATE reads it back. Zip: years 1980-2107, tar and ar: 1970
@@ -482,4 +486,4 @@ fit ustar signals TAR-NAME-ERROR."
        (error 'unsupported-algorithm
               :algorithm format
               :message "write-archive-bytes: no bzip2 compressor"))
-      (:ar (%write-ar-bytes entries :date date)))))
+      (:ar (%write-ar-bytes entries :date date :long-names long-names)))))
