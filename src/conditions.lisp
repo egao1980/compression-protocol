@@ -45,6 +45,17 @@ surrogate, or (format :ustar) too long for the name and prefix fields.
 Signalled before the entry's header is written, with a USE-VALUE restart
 that takes another name."))
 
+(define-condition ar-name-error (archive-error)
+  ((name :initarg :name :reader ar-name-error-name)
+   (reason :initarg :reason :reader ar-name-error-reason))
+  (:report (lambda (c s)
+             (format s "cannot write ar member name ~s: ~a"
+                     (ar-name-error-name c) (ar-name-error-reason c))))
+  (:documentation "A member name the 16-byte ar name field cannot hold: empty,
+more than 16 UTF-8 bytes, or with a space, `/', a control character or a
+surrogate. Signalled before the member's header is written, with a USE-VALUE
+restart that takes another name."))
+
 ;;; Trailing data (#39): octets after the last gzip member or bzip2 stream.
 ;;; gzip(1) and bzip2(1) warn and carry on; so does the default here.
 

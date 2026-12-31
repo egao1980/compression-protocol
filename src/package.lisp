@@ -61,6 +61,9 @@
            #:do-archive-stream
            #:archive-entry-type
            #:archive-entry-link-name
-           #:skip-entry))
+           #:skip-entry
+           #:ar-name-error
+           #:ar-name-error-name
+           #:ar-name-error-reason))
 
 (in-package #:compression-protocol)

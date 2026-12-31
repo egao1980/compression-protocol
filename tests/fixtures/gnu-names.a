@@ -1,0 +1,12 @@
+!<arch>
+//                                              58        `
+sixteen-bytes-ab/
+a-name-of-more-than-sixteen-bytes.txt/
+
+a.txt/          0           0     0     644     3         `
+odd
+/0              0           0     0     644     4         `
+even/18             0           0     0     644     5         `
+long
+
+empty/          0           0     0     644     0         `

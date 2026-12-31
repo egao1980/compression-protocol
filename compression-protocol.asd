@@ -1,6 +1,6 @@
 (defsystem "compression-protocol"
-  :version "0.16.1"
-  :description "CLOS compression codecs + zip/tar archive protocol for cl-stack"
+  :version "0.17.0"
+  :description "CLOS compression codecs + zip/tar/ar archive protocol for cl-stack"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ("encoding-protocol" (:version "buffer-protocol" "0.5.0") "trivial-gray-streams")
@@ -14,7 +14,8 @@
                (:file "crc32")
                (:file "zip")
                (:file "tar")
-               (:file "tar-stream"))
+               (:file "tar-stream")
+               (:file "ar"))
   :in-order-to ((test-op (test-op "compression-protocol/tests"))))
 
 (defsystem "compression-protocol/testing"
@@ -33,6 +34,7 @@
                (:file "zip-test")
                (:file "tar-test")
                (:file "tar-stream-test")
+               (:file "ar-test")
                (:file "zip64-test")
                (:file "zip-deflate-test")
                (:file "damaged-stream-test")

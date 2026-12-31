@@ -1,1 +1,4 @@
 *.tar binary
+*.a binary
+*.deb binary
+*.sh text eol=lf
