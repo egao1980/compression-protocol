@@ -121,6 +121,19 @@
                       "x.o/            0           0     0     644     4         `|"
                       "code")))))
 
+(deftest ar-skips-the-bsd-symbol-table
+  (testing "as Apple's ar rc writes it, and with a short name"
+    (ok (equal '(("x.o" "code"))
+               (%ar-contents
+                (%ascii "!<arch>|"
+                        "#1/20           0           0     0     100644  24        `|"
+                        "__.SYMDEF SORTED" (make-string 4 :initial-element (code-char 0))
+                        "abcd"
+                        "__.SYMDEF       0           0     0     100644  2         `|"
+                        "ab"
+                        "x.o             0           0     0     100644  4         `|"
+                        "code"))))))
+
 (deftest-parametrize ar-names-that-do-not-fit
     ((name) :ids ("empty" "17-bytes" "16-characters-17-bytes" "space" "slash" "newline" "nul")
      ("")
@@ -249,7 +262,7 @@
                (let ((names (append (mapcar #'first entries)
                                     '("a-name-of-more-than-sixteen-bytes.txt"))))
                  (%write-octets (%ascii "long|") (file (first (last names))))
-                 (apply #'ar "rc" "theirs.a" names)
+                 (apply #'ar "rcS" "theirs.a" names)
                  (let ((archive (open-archive (file "theirs.a") :format :ar)))
                    (ok (equal names (mapcar #'archive-entry-name (archive-entries archive))))
                    (ok (every (lambda (n) (equalp (%file-octets (file n)) (read-entry archive n)))

@@ -4,8 +4,8 @@
 ;;; ASCII header and their data, padded with a line feed to an even offset.
 ;;; Written as dpkg-deb writes a .deb: space-padded names with no trailing `/',
 ;;; the mode with its regular-file bits. Read also: GNU names (trailing `/',
-;;; `//' table) and BSD names (`#1/N'). A symbol table (`/', `/SYM64/') is
-;;; skipped; thin archives are refused.
+;;; `//' table) and BSD names (`#1/N'). A symbol table (GNU `/' and `/SYM64/',
+;;; BSD `__.SYMDEF...') is skipped; thin archives are refused.
 
 (defconstant +ar-header-size+ 60)
 (defconstant +ar-regular-file+ #o100000
@@ -70,17 +70,19 @@
         (flet ((hand-out (name name-size)
                  ;; NAME-SIZE octets of the data were the name (BSD).
                  (let ((data-size (- size name-size)))
-                   (%hand-out-entry
-                    function
-                    (make-instance 'archive-entry
-                                   :name name
-                                   :type :file
-                                   :uncompressed-size data-size
-                                   :compressed-size data-size
-                                   :header-offset (+ off +ar-header-size+ name-size)
-                                   :mode (logand #o7777 (%ar-number header 40 8 8 off))
-                                   :date (+ +unix-epoch+ (%ar-number header 16 12 10 off)))
-                    in buffer :ar off max-size)))
+                   (if (eql 0 (search "__.SYMDEF" name)) ; the BSD symbol table
+                       (%skip-data in data-size buffer :ar off size)
+                       (%hand-out-entry
+                        function
+                        (make-instance 'archive-entry
+                                       :name name
+                                       :type :file
+                                       :uncompressed-size data-size
+                                       :compressed-size data-size
+                                       :header-offset (+ off +ar-header-size+ name-size)
+                                       :mode (logand #o7777 (%ar-number header 40 8 8 off))
+                                       :date (+ +unix-epoch+ (%ar-number header 16 12 10 off)))
+                        in buffer :ar off max-size))))
                (prefix-p (prefix)
                  (eql 0 (search prefix field))))
           (cond

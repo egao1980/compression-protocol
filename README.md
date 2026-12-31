@@ -126,9 +126,9 @@ ar archives (0.17.0, #66): the common `ar` format as `dpkg-deb` writes it, for `
 
 - Entries: `(name data &key mode date uid gid)`. Defaults: mode `#o644`, the archive's `:date` (1980-01-01 00:00), uid and gid 0, so two writes of the same entries are equal. A value its header field cannot hold, or a `:directory`, signals `archive-error`.
 - A name is 1 to 16 UTF-8 bytes with no space, `/` or control character. Otherwise `ar-name-error` (an `archive-error`; readers `ar-name-error-name`, `ar-name-error-reason`), with a `use-value` restart that takes another name. GNU `ar` itself keeps only 15 bytes of a 16-byte name written this way, so stay at 15 for files it must read.
-- `open-archive`, `read-entry`, `map-archive-stream` and `do-archive-stream` take `:ar`. They also read GNU long names (`//` table) and BSD ones (`#1/N`), and skip a GNU symbol table. Thin archives signal `archive-error`.
+- `open-archive`, `read-entry`, `map-archive-stream` and `do-archive-stream` take `:ar`. They also read GNU long names (`//` table) and BSD ones (`#1/N`), and skip a GNU or BSD symbol table (`/`, `__.SYMDEF`). Thin archives signal `archive-error`.
 - Not written: long names, symbol tables, thin archives.
-- Tests: a `dpkg-deb` package rewritten from its members is byte-identical (`tests/fixtures/ar_fixtures.sh`). Where the tools are on PATH, `ar` lists and extracts our output, we read `ar rc` output, and `dpkg-deb --info` / `--contents` accept a `.deb` built here. The CI job `test-ar` requires both tools.
+- Tests: a `dpkg-deb` package rewritten from its members is byte-identical (`tests/fixtures/ar_fixtures.sh`). Where the tools are on PATH, `ar` lists and extracts our output, we read `ar rcS` output, and `dpkg-deb --info` / `--contents` accept a `.deb` built here. The CI job `test-ar` requires both tools.
 Internals (0.14.0, backend 0.6.2): archive writers and `ensure-octets` / bounded `decompress` collect octets in bulk through `buffer-protocol` (#52); zip records are declared once for reader and writer (#53); the Gray wrapper streams share one base (#51); the chipz backend declares each algorithm in one form (#56). Output bytes are unchanged.
 
 CRC-32 (0.9.0): `(crc32 octets &key start end crc)` is the zip / gzip / `zlib.crc32` checksum. `:crc` continues a running value.
